@@ -325,15 +325,16 @@ parse_ioreg_pci(Bin) when is_binary(Bin) ->
         fun(#{entry_name := EntryName, id := ServicePath, props := PropsBin}) ->
             Vid = extract_le_data_prop(PropsBin, <<"vendor-id">>, 2),
             Did = extract_le_data_prop(PropsBin, <<"device-id">>, 2),
+            Sdid = extract_le_data_prop(PropsBin, <<"subsystem-id">>, 2),
             PClass = extract_le_data_prop(PropsBin, <<"class-code">>, 3),
             IsBridge = is_integer(PClass) andalso ((PClass bsr 16) band 16#ff) =:= 16#06,
-            case (not IsBridge) andalso is_integer(Vid) andalso is_integer(Did) andalso is_known_npu_pci(Vid, Did) of
+            case (not IsBridge) andalso is_integer(Vid) andalso is_integer(Did) andalso is_known_npu_pci(Vid, Did, Sdid) of
                 false ->
                     false;
                 true ->
                     Pci0 = #{vendor_id => Vid, device_id => Did},
                     Pci1 = maybe_put(Pci0, subsystem_vendor_id, extract_le_data_prop(PropsBin, <<"subsystem-vendor-id">>, 2)),
-                    Pci2 = maybe_put(Pci1, subsystem_device_id, extract_le_data_prop(PropsBin, <<"subsystem-id">>, 2)),
+                    Pci2 = maybe_put(Pci1, subsystem_device_id, Sdid),
                     Pci3 = maybe_put(Pci2, revision, extract_le_data_prop(PropsBin, <<"revision-id">>, 1)),
                     Pci4 = maybe_put(Pci3, pci_class, PClass),
                     Name = pick_first_nonempty([strip_at_location(EntryName), <<"IOPCIDevice">>]),
@@ -775,16 +776,18 @@ is_known_npu_usb(16#03e7, 16#f63b) -> true;
 is_known_npu_usb(16#2207, 16#1808) -> true;
 is_known_npu_usb(_, _) -> false.
 
-is_known_npu_pci(16#1e60, D) when D =:= 16#2864; D =:= 16#45c4 -> true;
-is_known_npu_pci(16#1ac1, 16#089a) -> true;
-is_known_npu_pci(16#8086, D) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e -> true;
-is_known_npu_pci(16#1022, D) when D =:= 16#1502; D =:= 16#17f0 -> true;
-is_known_npu_pci(16#17cb, D) when D =:= 16#a100; D =:= 16#a080 -> true;
-is_known_npu_pci(16#1fe9, 16#0100) -> true;
-is_known_npu_pci(16#1f9d, 16#0100) -> true;
-is_known_npu_pci(16#1da3, D) when D =:= 16#1000; D =:= 16#1020; D =:= 16#1060 -> true;
-is_known_npu_pci(16#1d87, 16#1808) -> true;
-is_known_npu_pci(_, _) -> false.
+is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4 -> true;
+is_known_npu_pci(16#1ac1, 16#089a, _) -> true;
+is_known_npu_pci(16#1ae0, 16#0027, S) when S =:= 16#004e; S =:= 16#004f -> true;
+is_known_npu_pci(16#1ae0, D, _) when D =:= 16#005e; D =:= 16#0062; D =:= 16#0063; D =:= 16#006f; D =:= 16#0076 -> true;
+is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e -> true;
+is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0 -> true;
+is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080 -> true;
+is_known_npu_pci(16#1fe9, 16#0100, _) -> true;
+is_known_npu_pci(16#1f9d, 16#0100, _) -> true;
+is_known_npu_pci(16#1da3, D, _) when D =:= 16#1000; D =:= 16#1020; D =:= 16#1060 -> true;
+is_known_npu_pci(16#1d87, 16#1808, _) -> true;
+is_known_npu_pci(_, _, _) -> false.
 
 maybe_put(Map, _K, undefined) -> Map;
 maybe_put(Map, K, V) -> Map#{K => V}.

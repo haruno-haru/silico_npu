@@ -101,11 +101,17 @@ static int is_known_npu_usb(uint16_t vid, uint16_t pid) {
     return 0;
 }
 
-static int is_known_npu_pci(uint16_t vid, uint16_t did) {
+static int is_known_npu_pci(uint16_t vid, uint16_t did, uint16_t sdid) {
     /* Hailo-8 / Hailo-8L / Hailo-10H */
     if (vid == 0x1e60u && (did == 0x2864u || did == 0x45c4u)) return 1;
     /* Google Coral PCIe / M.2 Edge TPU */
     if (vid == 0x1ac1u && did == 0x089au) return 1;
+    /* Google Cloud TPU v2/v3 (0x0027 + subsys 0x004e/0x004f), v4, v5p, v5e, v6e, 7x */
+    if (vid == 0x1ae0u) {
+        if (did == 0x0027u && (sdid == 0x004eu || sdid == 0x004fu)) return 1;
+        if (did == 0x005eu || did == 0x0062u || did == 0x0063u ||
+            did == 0x006fu || did == 0x0076u) return 1;
+    }
     /* Intel Core Ultra integrated NPU (Meteor/Arrow/Lunar/Panther Lake) */
     if (vid == 0x8086u && (did == 0x7d1du || did == 0x643eu || did == 0xad1du || did == 0xb03eu)) return 1;
     /* AMD Ryzen AI XDNA / XDNA 2 NPU */
@@ -642,14 +648,19 @@ static void probe_macos_pci(
 
     io_object_t svc;
     while ((svc = IOIteratorNext(iter)) != 0) {
-        uint64_t vid = 0, did = 0;
+        uint64_t vid = 0, did = 0, sdid = 0;
         CFTypeRef vref = IORegistryEntryCreateCFProperty(svc, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
         CFTypeRef dref = IORegistryEntryCreateCFProperty(svc, CFSTR("device-id"), kCFAllocatorDefault, 0);
+        CFTypeRef sdref = IORegistryEntryCreateCFProperty(svc, CFSTR("subsystem-id"), kCFAllocatorDefault, 0);
         int has_ids = (vref && cf_to_u64(vref, &vid) && dref && cf_to_u64(dref, &did));
+        if (sdref) {
+            (void)cf_to_u64(sdref, &sdid);
+            CFRelease(sdref);
+        }
         if (vref) CFRelease(vref);
         if (dref) CFRelease(dref);
 
-        if (!has_ids || !is_known_npu_pci((uint16_t)vid, (uint16_t)did)) {
+        if (!has_ids || !is_known_npu_pci((uint16_t)vid, (uint16_t)did, (uint16_t)sdid)) {
             IOObjectRelease(svc);
             continue;
         }
@@ -917,17 +928,26 @@ static void read_driver_and_version(
     }
 }
 
-static void read_iommu_group_into_list(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *groups_list) {
+static int read_iommu_group_id(const char *dev_dir, uint64_t *out_gid) {
     char path[PATH_MAX];
     char base[64];
-    if (!join_path(path, sizeof(path), dev_dir, "/iommu_group")) return;
-    if (read_link_basename(path, base, sizeof(base))) {
-        char *end = NULL;
-        errno = 0;
-        unsigned long gid = strtoul(base, &end, 10);
-        if (errno == 0 && end != base && *end == '\0') {
-            *groups_list = enif_make_list_cell(env, enif_make_uint64(env, (uint64_t)gid), *groups_list);
-        }
+    if (!join_path(path, sizeof(path), dev_dir, "/iommu_group")) return 0;
+    if (!read_link_basename(path, base, sizeof(base))) return 0;
+    if (!isdigit((unsigned char)base[0])) return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long gid = strtoul(base, &end, 10);
+    if (errno == 0 && end != base && *end == '\0') {
+        *out_gid = (uint64_t)gid;
+        return 1;
+    }
+    return 0;
+}
+
+static void read_iommu_group_into_list(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *groups_list) {
+    uint64_t gid = 0;
+    if (read_iommu_group_id(dev_dir, &gid)) {
+        *groups_list = enif_make_list_cell(env, enif_make_uint64(env, gid), *groups_list);
     }
 }
 
@@ -1049,13 +1069,15 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *d
     if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
         map_put(env, &pci, "current_link_speed_raw", make_bin(env, sbuf));
 
-    if (join_path(path, sizeof(path), pci_dir, "/current_link_width") && read_file_u64_base(path, 10, &uv) && uv > 0)
+    if (join_path(path, sizeof(path), pci_dir, "/current_link_width") &&
+        read_file_u64_base(path, 10, &uv) && uv >= 1 && uv <= 32)
         map_put(env, &pci, "current_link_width", enif_make_uint64(env, uv));
 
     if (join_path(path, sizeof(path), pci_dir, "/max_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
         map_put(env, &pci, "max_link_speed_raw", make_bin(env, sbuf));
 
-    if (join_path(path, sizeof(path), pci_dir, "/max_link_width") && read_file_u64_base(path, 10, &uv) && uv > 0)
+    if (join_path(path, sizeof(path), pci_dir, "/max_link_width") &&
+        read_file_u64_base(path, 10, &uv) && uv >= 1 && uv <= 32)
         map_put(env, &pci, "max_link_width", enif_make_uint64(env, uv));
 
     map_put(env, dev, "pci", pci);
@@ -1170,8 +1192,17 @@ static void probe_linux_accel(
         attach_dev_major_minor(env, cdir, &details);
 
         char dev_node[320];
+        char alt_node[320];
+        struct stat st;
         if (join_path(dev_node, sizeof(dev_node), "/dev/accel/", ent->d_name)) {
-            attach_device_node_access(env, dev_node, &dev, warnings_list);
+            if (lstat(dev_node, &st) == 0) {
+                attach_device_node_access(env, dev_node, &dev, warnings_list);
+            } else if (join_path(alt_node, sizeof(alt_node), "/dev/", ent->d_name) &&
+                       lstat(alt_node, &st) == 0) {
+                attach_device_node_access(env, alt_node, &dev, warnings_list);
+            } else {
+                attach_device_node_access(env, dev_node, &dev, warnings_list);
+            }
         }
 
         if (is_pci_device_dir(phys_dir)) {
@@ -1512,6 +1543,12 @@ static void probe_linux_remoteproc_cdsp(
     closedir(d);
 }
 
+static int is_cloud_tpu_vfio_pci(uint16_t vid, uint16_t did) {
+    /* Google Cloud TPU v5p, v5e, v6e, and 7x operate natively via vfio-pci. */
+    return (vid == 0x1ae0u &&
+            (did == 0x0062u || did == 0x0063u || did == 0x006fu || did == 0x0076u));
+}
+
 static void probe_linux_pci_allowlist(
     ErlNifEnv *env,
     ERL_NIF_TERM *devices_list,
@@ -1531,9 +1568,13 @@ static void probe_linux_pci_allowlist(
         if (!join_path(vpath, sizeof(vpath), pdir, "/vendor")) continue;
         if (!join_path(dpath, sizeof(dpath), pdir, "/device")) continue;
 
-        uint64_t vid = 0, did = 0, pclass = 0;
+        uint64_t vid = 0, did = 0, sdid = 0, pclass = 0;
         if (!read_file_u64_base(vpath, 0, &vid) || !read_file_u64_base(dpath, 0, &did)) continue;
-        if (!is_known_npu_pci((uint16_t)vid, (uint16_t)did)) continue;
+        char sdpath[PATH_MAX];
+        if (join_path(sdpath, sizeof(sdpath), pdir, "/subsystem_device")) {
+            (void)read_file_u64_base(sdpath, 0, &sdid);
+        }
+        if (!is_known_npu_pci((uint16_t)vid, (uint16_t)did, (uint16_t)sdid)) continue;
         char cpath[PATH_MAX];
         if (join_path(cpath, sizeof(cpath), pdir, "/class") &&
             read_file_u64_base(cpath, 0, &pclass) && ((pclass >> 16) & 0xffu) == 0x06u) {
@@ -1557,8 +1598,58 @@ static void probe_linux_pci_allowlist(
 
         attach_pci_info(env, phys_dir, &dev);
         attach_numa_node(env, phys_dir, &dev);
-        read_driver_and_version(env, phys_dir, &dev, NULL, 0);
-        read_iommu_group_into_list(env, phys_dir, &groups);
+        char drv_name[128] = "";
+        read_driver_and_version(env, phys_dir, &dev, drv_name, sizeof(drv_name));
+        uint64_t iommu_gid = 0;
+        int has_iommu = read_iommu_group_id(phys_dir, &iommu_gid);
+        if (has_iommu) {
+            groups = enif_make_list_cell(env, enif_make_uint64(env, iommu_gid), groups);
+        }
+
+        /* Google Cloud TPU v5p/v5e/v6e/7x run natively in userspace via vfio-pci. */
+        if (is_cloud_tpu_vfio_pci((uint16_t)vid, (uint16_t)did) &&
+            strcmp(drv_name, "vfio-pci") == 0 && has_iommu) {
+            char vfio_node[64];
+            snprintf(vfio_node, sizeof(vfio_node), "/dev/vfio/%llu", (unsigned long long)iommu_gid);
+            struct stat st;
+            if (lstat(vfio_node, &st) == 0) {
+                map_put(env, &dev, "device_path", make_bin(env, vfio_node));
+                int grp_rw = (access(vfio_node, R_OK | W_OK) == 0);
+                int ctl_rw = 0;
+                if (lstat("/dev/vfio/vfio", &st) == 0) {
+                    ctl_rw = (access("/dev/vfio/vfio", R_OK | W_OK) == 0);
+                } else {
+                    *warnings_list = enif_make_list_cell(
+                        env, make_bin(env, "missing_device_node:/dev/vfio/vfio"), *warnings_list);
+                }
+                map_put(env, &dev, "accessible", enif_make_atom(env, (grp_rw && ctl_rw) ? "true" : "false"));
+                map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+            } else {
+                char wbuf[128];
+                if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", vfio_node)) {
+                    *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+                }
+            }
+
+            char vdev_dir[PATH_MAX];
+            if (join_path(vdev_dir, sizeof(vdev_dir), phys_dir, "/vfio-dev")) {
+                DIR *vd = opendir(vdev_dir);
+                if (vd) {
+                    char best_vdev[128] = "";
+                    struct dirent *vent;
+                    while ((vent = readdir(vd)) != NULL) {
+                        if (vent->d_name[0] == '.') continue;
+                        if (best_vdev[0] == '\0' || strcmp(vent->d_name, best_vdev) < 0) {
+                            copy_str_bounded(best_vdev, sizeof(best_vdev), vent->d_name);
+                        }
+                    }
+                    closedir(vd);
+                    if (best_vdev[0] != '\0') {
+                        map_put_bin_key(env, &details, "linux.vfio_device", make_bin(env, best_vdev));
+                    }
+                }
+            }
+        }
 
         map_put(env, &dev, "iommu_groups", groups);
         map_put(env, &dev, "details", details);

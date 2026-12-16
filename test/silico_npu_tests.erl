@@ -310,6 +310,209 @@ unit_parsers_and_invariants_test() ->
     %% Linux sysfs realpath guard must reject targets outside /sys/.
     ?assertEqual(error, silico_npu_linux_pure:resolve_sysfs_realpath(tmp_base_dir())).
 
+cloud_tpu_and_pci_link_sanitization_test() ->
+    Raw = #{
+        os => linux,
+        arch => x86_64,
+        kernel_release => <<"6.6.0">>,
+        complete => true,
+        warnings => [],
+        raw_devices => [
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:04.0">>,
+                name => <<"accel0">>,
+                bus => pci,
+                phase => 1,
+                driver => <<"accel">>,
+                state => ready,
+                device_path => <<"/dev/accel0">>,
+                accessible => true,
+                pci => #{
+                    slot => <<"0000:00:04.0">>,
+                    vendor_id => 16#1ae0,
+                    device_id => 16#0027,
+                    subsystem_vendor_id => 16#1ae0,
+                    subsystem_device_id => 16#004f,
+                    pci_class => 16#ff0000
+                },
+                iommu_groups => [],
+                details => #{<<"linux.subsystem">> => <<"accel">>}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:05.0">>,
+                name => <<"0000:00:05.0">>,
+                bus => pci,
+                phase => 2,
+                driver => <<"vfio-pci">>,
+                state => ready,
+                device_path => <<"/dev/vfio/0">>,
+                accessible => true,
+                numa_node => 0,
+                pci => #{
+                    slot => <<"0000:00:05.0">>,
+                    vendor_id => 16#1ae0,
+                    device_id => 16#0063,
+                    subsystem_vendor_id => 16#1ae0,
+                    subsystem_device_id => 16#00af,
+                    revision => 0,
+                    pci_class => 16#ff0000,
+                    current_link_speed_raw => <<"Unknown">>,
+                    current_link_width => 0,
+                    max_link_speed_raw => <<"Unknown">>,
+                    max_link_width => 255
+                },
+                iommu_groups => [0],
+                details => #{<<"linux.subsystem">> => <<"pci">>, <<"linux.vfio_device">> => <<"vfio0">>}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:06.0">>,
+                name => <<"0000:00:06.0">>,
+                bus => pci,
+                phase => 2,
+                driver => <<"vfio-pci">>,
+                state => ready,
+                device_path => <<"/dev/vfio/1">>,
+                accessible => true,
+                pci => #{vendor_id => 16#1ae0, device_id => 16#006f},
+                iommu_groups => [1],
+                details => #{<<"linux.subsystem">> => <<"pci">>}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:07.0">>,
+                name => <<"0000:00:07.0">>,
+                bus => pci,
+                phase => 2,
+                driver => <<"vfio-pci">>,
+                state => ready,
+                device_path => <<"/dev/vfio/2">>,
+                accessible => true,
+                pci => #{vendor_id => 16#1ae0, device_id => 16#0076},
+                iommu_groups => [2],
+                details => #{<<"linux.subsystem">> => <<"pci">>}
+            },
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:07.1">>,
+                name => <<"0000:00:07.1">>,
+                bus => pci,
+                phase => 2,
+                driver => <<"vfio-pci">>,
+                state => ready,
+                device_path => <<"/dev/vfio/3">>,
+                accessible => true,
+                pci => #{vendor_id => 16#1ae0, device_id => 16#0076},
+                iommu_groups => [3],
+                details => #{<<"linux.subsystem">> => <<"pci">>}
+            }
+        ]
+    },
+    Snap = silico_npu:normalize_raw(Raw, nif),
+    [V3, V5e, V6e, T7a, T7b] = maps:get(devices, Snap),
+
+    ?assertEqual(<<"Google">>, maps:get(vendor, V3)),
+    ?assertEqual(<<"cloud-tpu">>, maps:get(family, V3)),
+    ?assertEqual(<<"tpu-v3">>, maps:get(model, V3)),
+    ?assertEqual(<<"/dev/accel0">>, maps:get(device_path, V3)),
+
+    ?assertEqual(<<"Google">>, maps:get(vendor, V5e)),
+    ?assertEqual(<<"cloud-tpu">>, maps:get(family, V5e)),
+    ?assertEqual(<<"tpu-v5e">>, maps:get(model, V5e)),
+    ?assertEqual(ready, maps:get(state, V5e)),
+    ?assertEqual(<<"/dev/vfio/0">>, maps:get(device_path, V5e)),
+    ?assertEqual(true, maps:get(accessible, V5e)),
+    ?assertEqual([0], maps:get(iommu_groups, V5e)),
+    V5ePci = maps:get(pci, V5e),
+    ?assertNot(maps:is_key(current_link_speed_mts, V5ePci)),
+    ?assertNot(maps:is_key(current_link_width, V5ePci)),
+    ?assertNot(maps:is_key(max_link_speed_mts, V5ePci)),
+    ?assertNot(maps:is_key(max_link_width, V5ePci)),
+
+    ?assertEqual(<<"tpu-v6e">>, maps:get(model, V6e)),
+    ?assertEqual(<<"tpu-7x">>, maps:get(model, T7a)),
+    ?assertEqual(<<"tpu-7x">>, maps:get(model, T7b)),
+    ?assertEqual(<<"/dev/vfio/3">>, maps:get(device_path, T7b)),
+
+    %% Verify v2/v4/v5p classification, unknown 0x0027 subsys fallback, and PCI link width boundaries.
+    RawExtra = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{id => <<"a">>, name => <<"a">>, bus => pci,
+              pci => #{vendor_id => 16#1ae0, device_id => 16#0027, subsystem_device_id => 16#004e,
+                       current_link_width => 32, max_link_width => 33}},
+            #{id => <<"b">>, name => <<"b">>, bus => pci,
+              pci => #{vendor_id => 16#1ae0, device_id => 16#005e,
+                       current_link_width => -1, max_link_width => 16}},
+            #{id => <<"c">>, name => <<"c">>, bus => pci,
+              pci => #{vendor_id => 16#1ae0, device_id => 16#0062}},
+            #{id => <<"d">>, name => <<"d">>, bus => pci,
+              pci => #{vendor_id => 16#1ae0, device_id => 16#0027, subsystem_device_id => 16#9999}}
+        ]
+    },
+    [V2, V4, V5p, VUnk] = maps:get(devices, silico_npu:normalize_raw(RawExtra, pure_erlang)),
+    ?assertEqual(<<"tpu-v2">>, maps:get(model, V2)),
+    ?assertEqual(32, maps:get(current_link_width, maps:get(pci, V2))),
+    ?assertNot(maps:is_key(max_link_width, maps:get(pci, V2))),
+    ?assertEqual(<<"tpu-v4">>, maps:get(model, V4)),
+    ?assertNot(maps:is_key(current_link_width, maps:get(pci, V4))),
+    ?assertEqual(16, maps:get(max_link_width, maps:get(pci, V4))),
+    ?assertEqual(<<"tpu-v5p">>, maps:get(model, V5p)),
+    ?assertEqual(<<"cloud-tpu">>, maps:get(family, VUnk)),
+    ?assertNot(maps:is_key(model, VUnk)),
+
+    %% Verify PCI allowlist rejects non-TPU 0x1ae0 devices (NVMe, gVNIC, unknown 0x0027 subsys)
+    %% and accepts valid Cloud TPU IDs (including ASCII-quoted CFData byte encodings in ioreg).
+    TpuIoregBin = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100, retain 33>\n"
+        "  +-o pci-nvme@0  <class IOPCIDevice, id 0x100000601, registered, matched, active>\n"
+        "      {\n"
+        "        \"vendor-id\" = <e01a0000>\n"
+        "        \"device-id\" = <1f000000>\n"
+        "        \"class-code\" = <02080100>\n"
+        "      }\n"
+        "  +-o pci-gvnic@1  <class IOPCIDevice, id 0x100000602, registered, matched, active>\n"
+        "      {\n"
+        "        \"vendor-id\" = <e01a0000>\n"
+        "        \"device-id\" = <\"B\">\n"
+        "        \"class-code\" = <00000200>\n"
+        "      }\n"
+        "  +-o pci-bad-subsys@2  <class IOPCIDevice, id 0x100000603, registered, matched, active>\n"
+        "      {\n"
+        "        \"vendor-id\" = <e01a0000>\n"
+        "        \"device-id\" = <\"'\">\n"
+        "        \"subsystem-id\" = <99990000>\n"
+        "        \"class-code\" = <0000ff00>\n"
+        "      }\n"
+        "  +-o pci-no-subsys@3  <class IOPCIDevice, id 0x100000604, registered, matched, active>\n"
+        "      {\n"
+        "        \"vendor-id\" = <e01a0000>\n"
+        "        \"device-id\" = <\"'\">\n"
+        "        \"class-code\" = <0000ff00>\n"
+        "      }\n"
+        "  +-o pci-tpu-v2@4  <class IOPCIDevice, id 0x100000605, registered, matched, active>\n"
+        "      {\n"
+        "        \"vendor-id\" = <e01a0000>\n"
+        "        \"device-id\" = <\"'\">\n"
+        "        \"subsystem-id\" = <\"N\">\n"
+        "        \"class-code\" = <0000ff00>\n"
+        "      }\n"
+        "  +-o pci-tpu-v5e@5  <class IOPCIDevice, id 0x100000606, registered, matched, active>\n"
+        "      {\n"
+        "        \"vendor-id\" = <e01a0000>\n"
+        "        \"device-id\" = <\"c\">\n"
+        "        \"class-code\" = <0000ff00>\n"
+        "      }\n"
+    >>,
+    ParsedTpus = silico_npu_darwin_pure:parse_ioreg_pci(TpuIoregBin),
+    ?assertEqual(2, length(ParsedTpus)),
+    [NormTpuV2, NormTpuV5e] = maps:get(devices, silico_npu:normalize_raw(#{
+        os => macos, arch => aarch64, raw_devices => ParsedTpus
+    }, pure_erlang)),
+    ?assertEqual(<<"tpu-v2">>, maps:get(model, NormTpuV2)),
+    ?assertEqual(<<"tpu-v5e">>, maps:get(model, NormTpuV5e)),
+
+    {ok, Summary} = silico_npu:format_devices(Snap),
+    ?assert(binary:match(Summary, <<"Google / cloud-tpu (tpu-v5e)">>) =/= nomatch).
+
 nested_symlink_realpath_test() ->
     %% Mirrors Linux /sys/class/hailo_chardev/hailo0/device where BOTH hailo0 and device are symlinks.
     TmpRoot = filename:join(tmp_base_dir(), "silico_npu_symlink_" ++ integer_to_list(erlang:unique_integer([positive]))),

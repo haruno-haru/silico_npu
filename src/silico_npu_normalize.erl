@@ -304,6 +304,22 @@ classify_by_pci(#{vendor_id := 16#1e60}) ->
     {ok, {<<"Hailo">>, <<"hailo">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#1ac1, device_id := 16#089a}) ->
     {ok, {<<"Google">>, <<"edge-tpu">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0027, subsystem_device_id := 16#004e}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-v2">>, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0027, subsystem_device_id := 16#004f}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-v3">>, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0027}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#005e}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-v4">>, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0062}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-v5p">>, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0063}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-v5e">>, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#006f}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-v6e">>, unknown}};
+classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0076}) ->
+    {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-7x">>, unknown}};
 classify_by_pci(#{vendor_id := 16#8086, device_id := D})
   when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e ->
     {ok, {<<"Intel">>, <<"intel-npu">>, undefined, unknown}};
@@ -382,9 +398,9 @@ normalize_pci(M) when is_map(M) ->
         revision => opt_non_neg_int(maps:get(revision, M, undefined)),
         pci_class => opt_non_neg_int(maps:get(pci_class, M, undefined)),
         current_link_speed_mts => CurSpeed,
-        current_link_width => opt_pos_int(maps:get(current_link_width, M, undefined)),
+        current_link_width => opt_pci_link_width(maps:get(current_link_width, M, undefined)),
         max_link_speed_mts => MaxSpeed,
-        max_link_width => opt_pos_int(maps:get(max_link_width, M, undefined))
+        max_link_width => opt_pci_link_width(maps:get(max_link_width, M, undefined))
     }),
     case map_size(Norm) of
         0 -> undefined;
@@ -779,6 +795,9 @@ opt_nonempty_bin(_) -> undefined.
 
 opt_pos_int(N) when is_integer(N), N > 0 -> N;
 opt_pos_int(_) -> undefined.
+
+opt_pci_link_width(W) when is_integer(W), W >= 1, W =< 32 -> W;
+opt_pci_link_width(_) -> undefined.
 
 opt_non_neg_int(N) when is_integer(N), N >= 0 -> N;
 opt_non_neg_int(_) -> undefined.

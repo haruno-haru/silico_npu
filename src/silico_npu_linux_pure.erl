@@ -44,7 +44,7 @@ probe_accel() ->
             error ->
                 {DAcc, [<<"vanished_sysfs_device:accel">> | WAcc]};
             {ok, PhysDir} ->
-                DevNode = "/dev/accel/" ++ Name,
+                DevNode = resolve_accel_dev_node(Name),
                 {DevAccess, WNew} = check_dev_node(DevNode),
                 {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
                 {Drv, DrvVer} = read_driver_and_version(PhysDir),
@@ -314,9 +314,10 @@ probe_pci_allowlist() ->
         PDir = "/sys/bus/pci/devices/" ++ Slot,
         case {read_hex_u16(PDir ++ "/vendor"), read_hex_u16(PDir ++ "/device")} of
             {Vid, Did} when is_integer(Vid), is_integer(Did) ->
+                Sdid = read_hex_u16(PDir ++ "/subsystem_device"),
                 PClass = read_hex_u32(PDir ++ "/class"),
                 IsBridge = is_integer(PClass) andalso ((PClass bsr 16) band 16#ff) =:= 16#06,
-                case (not IsBridge) andalso is_known_npu_pci(Vid, Did) of
+                case (not IsBridge) andalso is_known_npu_pci(Vid, Did, Sdid) of
                     false ->
                         {DAcc, WAcc};
                     true ->
@@ -326,26 +327,58 @@ probe_pci_allowlist() ->
                             {ok, PhysDir} ->
                                 {PciMap, Numa} = read_pci_info(PhysDir),
                                 {Drv, DrvVer} = read_driver_and_version(PhysDir),
-                                Dev0 = #{
+                                Groups = read_iommu_groups(PhysDir),
+                                {VfioFields, VfioDetails, WNew} =
+                                    maybe_cloud_tpu_vfio(Vid, Did, Drv, Groups, PhysDir),
+                                Dev0 = maps:merge(#{
                                     id => list_to_binary(PhysDir),
                                     name => list_to_binary(Slot),
                                     bus => pci,
                                     phase => 2,
                                     state => unknown,
                                     pci => PciMap,
-                                    iommu_groups => read_iommu_groups(PhysDir),
-                                    details => #{<<"linux.subsystem">> => <<"pci">>}
-                                },
+                                    iommu_groups => Groups,
+                                    details => maps:merge(#{<<"linux.subsystem">> => <<"pci">>}, VfioDetails)
+                                }, VfioFields),
                                 Dev1 = maybe_put(Dev0, driver, Drv),
                                 Dev2 = maybe_put(Dev1, driver_version, DrvVer),
                                 Dev3 = maybe_put(Dev2, numa_node, Numa),
-                                {[Dev3 | DAcc], WAcc}
+                                {[Dev3 | DAcc], WNew ++ WAcc}
                         end
                 end;
             _ ->
                 {DAcc, WAcc}
         end
     end).
+
+maybe_cloud_tpu_vfio(16#1ae0, Did, <<"vfio-pci">>, [Gid | _], PhysDir)
+  when Did =:= 16#0062; Did =:= 16#0063; Did =:= 16#006f; Did =:= 16#0076 ->
+    VfioNode = "/dev/vfio/" ++ integer_to_list(Gid),
+    {Fields, Warnings} =
+        case file:read_link_info(VfioNode, [raw]) of
+            {ok, _} ->
+                GrpRw = is_dev_rw(VfioNode),
+                {CtlRw, CtlWarn} =
+                    case file:read_link_info("/dev/vfio/vfio", [raw]) of
+                        {ok, _} -> {is_dev_rw("/dev/vfio/vfio"), []};
+                        {error, _} -> {false, [<<"missing_device_node:/dev/vfio/vfio">>]}
+                    end,
+                {#{
+                    device_path => list_to_binary(VfioNode),
+                    accessible => GrpRw andalso CtlRw,
+                    state => ready
+                }, CtlWarn};
+            {error, _} ->
+                {#{}, [list_to_binary("missing_device_node:" ++ VfioNode)]}
+        end,
+    VDetails =
+        case lists:sort([E || E <- list_dir_entries(PhysDir ++ "/vfio-dev"), hd(E) =/= $.]) of
+            [First | _] -> #{<<"linux.vfio_device">> => list_to_binary(First)};
+            [] -> #{}
+        end,
+    {Fields, VDetails, Warnings};
+maybe_cloud_tpu_vfio(_, _, _, _, _) ->
+    {#{}, #{}, []}.
 
 probe_usb_allowlist() ->
     list_dir_fold("/sys/bus/usb/devices", <<"usb">>, fun(Entry, {DAcc, WAcc}) ->
@@ -417,28 +450,43 @@ is_known_npu_usb(16#03e7, 16#f63b) -> true;
 is_known_npu_usb(16#2207, 16#1808) -> true;
 is_known_npu_usb(_, _) -> false.
 
-is_known_npu_pci(16#1e60, D) when D =:= 16#2864; D =:= 16#45c4 -> true;
-is_known_npu_pci(16#1ac1, 16#089a) -> true;
-is_known_npu_pci(16#8086, D) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e -> true;
-is_known_npu_pci(16#1022, D) when D =:= 16#1502; D =:= 16#17f0 -> true;
-is_known_npu_pci(16#17cb, D) when D =:= 16#a100; D =:= 16#a080 -> true;
-is_known_npu_pci(16#1fe9, 16#0100) -> true;
-is_known_npu_pci(16#1f9d, 16#0100) -> true;
-is_known_npu_pci(16#1da3, D) when D =:= 16#1000; D =:= 16#1020; D =:= 16#1060 -> true;
-is_known_npu_pci(16#1d87, 16#1808) -> true;
-is_known_npu_pci(_, _) -> false.
+is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4 -> true;
+is_known_npu_pci(16#1ac1, 16#089a, _) -> true;
+is_known_npu_pci(16#1ae0, 16#0027, S) when S =:= 16#004e; S =:= 16#004f -> true;
+is_known_npu_pci(16#1ae0, D, _) when D =:= 16#005e; D =:= 16#0062; D =:= 16#0063; D =:= 16#006f; D =:= 16#0076 -> true;
+is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e -> true;
+is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0 -> true;
+is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080 -> true;
+is_known_npu_pci(16#1fe9, 16#0100, _) -> true;
+is_known_npu_pci(16#1f9d, 16#0100, _) -> true;
+is_known_npu_pci(16#1da3, D, _) when D =:= 16#1000; D =:= 16#1020; D =:= 16#1060 -> true;
+is_known_npu_pci(16#1d87, 16#1808, _) -> true;
+is_known_npu_pci(_, _, _) -> false.
+
+resolve_accel_dev_node(Name) ->
+    Primary = "/dev/accel/" ++ Name,
+    case file:read_link_info(Primary, [raw]) of
+        {ok, _} ->
+            Primary;
+        {error, _} ->
+            Alt = "/dev/" ++ Name,
+            case file:read_link_info(Alt, [raw]) of
+                {ok, _} -> Alt;
+                {error, _} -> Primary
+            end
+    end.
+
+is_dev_rw(Path) ->
+    case file:read_file_info(Path, [raw]) of
+        {ok, #file_info{access = read_write}} -> true;
+        _ -> false
+    end.
 
 %% Safe read-only permission check using file:read_file_info/2 without opening the device.
 check_dev_node(Path) ->
     case file:read_link_info(Path, [raw]) of
         {ok, _} ->
-            Acc =
-                case file:read_file_info(Path, [raw]) of
-                    {ok, #file_info{access = read_write}} -> true;
-                    {ok, _} -> false;
-                    _ -> false
-                end,
-            {#{device_path => list_to_binary(Path), accessible => Acc}, []};
+            {#{device_path => list_to_binary(Path), accessible => is_dev_rw(Path)}, []};
         {error, _} ->
             {#{}, [list_to_binary("missing_device_node:" ++ Path)]}
     end.
@@ -520,10 +568,16 @@ read_pci_info(PciDir) ->
     Pci5 = maybe_put(Pci4, revision, read_hex_u32(PciDir ++ "/revision")),
     Pci6 = maybe_put(Pci5, pci_class, read_hex_u32(PciDir ++ "/class")),
     Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed(PciDir ++ "/current_link_speed")),
-    Pci8 = maybe_put(Pci7, current_link_width, read_pos_dec_int(PciDir ++ "/current_link_width")),
+    Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
     Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed(PciDir ++ "/max_link_speed")),
-    Pci10 = maybe_put(Pci9, max_link_width, read_pos_dec_int(PciDir ++ "/max_link_width")),
+    Pci10 = maybe_put(Pci9, max_link_width, read_pci_link_width(PciDir ++ "/max_link_width")),
     {Pci10, read_numa_node(PciDir)}.
+
+read_pci_link_width(Path) ->
+    case read_dec_int(Path) of
+        N when is_integer(N), N >= 1, N =< 32 -> N;
+        _ -> undefined
+    end.
 
 read_numa_node(Dir) ->
     case read_dec_int(Dir ++ "/numa_node") of
