@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -366,6 +368,9 @@ static void probe_macos_ane(
         *complete = 0;
         return;
     }
+    if (iter == 0) {
+        return;
+    }
 
     uint64_t ane_min_khz = 0, ane_max_khz = 0;
     char freq_src[48] = "";
@@ -511,6 +516,9 @@ static void probe_macos_usb(
         *complete = 0;
         return;
     }
+    if (iter == 0) {
+        return;
+    }
 
     io_object_t svc;
     while ((svc = IOIteratorNext(iter)) != 0) {
@@ -626,6 +634,9 @@ static void probe_macos_pci(
     if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
         *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_pci_probe_failed"), *warnings_list);
         *complete = 0;
+        return;
+    }
+    if (iter == 0) {
         return;
     }
 

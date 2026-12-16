@@ -517,7 +517,14 @@ fetch_nif_helper_test() ->
                 ?assertEqual(true, fetch_nif:nif_abi_compatible("2.17")),
                 ?assertEqual(false, fetch_nif:nif_abi_compatible("2.15")),
                 ?assertEqual(true, fetch_nif:host_bypassed("github.com", "localhost,.github.com")),
-                ?assertEqual(false, fetch_nif:host_bypassed("notgithub.com", "github.com"))
+                ?assertEqual(false, fetch_nif:host_bypassed("notgithub.com", "github.com")),
+                ?assertEqual(false, fetch_nif:is_cross_compiling(#{})),
+                ?assertEqual(false, fetch_nif:is_cross_compiling(#{mix_target => "host"})),
+                ?assertEqual(true, fetch_nif:is_cross_compiling(#{crosscompile => "aarch64-nerves-linux-gnu"})),
+                ?assertEqual(true, fetch_nif:is_cross_compiling(#{nerves_sdk_sysroot => "/opt/nerves/sysroot"})),
+                ?assertEqual(true, fetch_nif:is_cross_compiling(#{nerves_system => "/opt/nerves/system"})),
+                ?assertEqual(true, fetch_nif:is_cross_compiling(#{rebar_target_arch => "aarch64-nerves-linux-gnu"})),
+                ?assertEqual(true, fetch_nif:is_cross_compiling(#{mix_target => "rpi5"}))
             after
                 _ = code:purge(fetch_nif),
                 _ = code:delete(fetch_nif),
