@@ -513,6 +513,108 @@ cloud_tpu_and_pci_link_sanitization_test() ->
     {ok, Summary} = silico_npu:format_devices(Snap),
     ?assert(binary:match(Summary, <<"Google / cloud-tpu (tpu-v5e)">>) =/= nomatch).
 
+upstream_accel_vendor_ids_and_drivers_test() ->
+    %% Verify upstream PCI IDs, Tenstorrent, Hailo v5, Movidius NCS1, real Axelera Metis IDs,
+    %% rejection of invalid 0x1f9d:0x0100, and driver classifications.
+    Raw = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [
+            #{id => <<"01">>, name => <<"accel0">>, bus => pci, phase => 1, driver => <<"intel_vpu">>,
+              state => ready, device_path => <<"/dev/accel/accel0">>, accessible => true,
+              min_freq_khz => 400000, max_freq_khz => 1950000,
+              pci => #{vendor_id => 16#8086, device_id => 16#fd3e}},
+            #{id => <<"02">>, name => <<"accel1">>, bus => pci, phase => 1, driver => <<"intel_vpu">>,
+              state => ready, pci => #{vendor_id => 16#8086, device_id => 16#d71d}},
+            #{id => <<"03">>, name => <<"accel2">>, bus => pci, phase => 1, driver => <<"amdxdna">>,
+              state => ready, pci => #{vendor_id => 16#1022, device_id => 16#17f2}},
+            #{id => <<"04">>, name => <<"accel3">>, bus => pci, phase => 1, driver => <<"qaic">>,
+              state => ready, pci => #{vendor_id => 16#17cb, device_id => 16#a110}},
+            #{id => <<"05">>, name => <<"hl0">>, bus => pci, phase => 1, driver => <<"habanalabs">>,
+              state => ready, device_path => <<"/dev/hl0">>, accessible => true,
+              pci => #{vendor_id => 16#1da3, device_id => 16#0001}},
+            #{id => <<"06">>, name => <<"accel4">>, bus => pci, phase => 1, driver => <<"habanalabs">>,
+              state => ready, pci => #{vendor_id => 16#1da3, device_id => 16#1061}},
+            #{id => <<"07">>, name => <<"h1x-0">>, bus => pci, phase => 1, driver => <<"hailo1x">>,
+              state => ready, device_path => <<"/dev/h1x-0">>, accessible => true,
+              pci => #{vendor_id => 16#1e60, device_id => 16#43a2}},
+            #{id => <<"08">>, name => <<"metis-0:1:0">>, bus => pci, phase => 1, driver => <<"axl">>,
+              state => ready, device_path => <<"/dev/metis-0:1:0">>, accessible => true,
+              pci => #{vendor_id => 16#1f9d, device_id => 16#1100}},
+            #{id => <<"09">>, name => <<"tenstorrent!0">>, bus => pci, phase => 1, driver => <<"tenstorrent">>,
+              state => ready, device_path => <<"/dev/tenstorrent/0">>, accessible => true,
+              pci => #{vendor_id => 16#1e52, device_id => 16#401e}},
+            #{id => <<"10">>, name => <<"tenstorrent!1">>, bus => pci, phase => 1, driver => <<"tenstorrent">>,
+              state => ready, device_path => <<"/dev/tenstorrent/1">>, accessible => true,
+              pci => #{vendor_id => 16#1e52, device_id => 16#b140}},
+            #{id => <<"11">>, name => <<"memx0">>, bus => pci, phase => 1, driver => <<"memx_cascade_plus_pcie">>,
+              state => ready, device_path => <<"/dev/memx0">>, accessible => true,
+              pci => #{vendor_id => 16#1fe9, device_id => 16#0101}},
+            #{id => <<"12">>, name => <<"1-2">>, bus => usb, phase => 2,
+              usb => #{vendor_id => 16#03e7, product_id => 16#2150}},
+            #{id => <<"13">>, name => <<"renderD129">>, bus => soc, phase => 1, driver => <<"RKNPU">>,
+              state => ready, device_path => <<"/dev/dri/renderD129">>, accessible => true,
+              details => #{<<"linux.subsystem">> => <<"drm">>}},
+            #{id => <<"14">>, name => <<"other">>, bus => soc, phase => 1,
+              state => ready, details => #{<<"linux.subsystem">> => <<"accel">>, <<"dt.compatible">> => <<"qcom,unrelated">>}}
+        ]
+    },
+    Devs = maps:get(devices, silico_npu:normalize_raw(Raw, nif)),
+    ById = maps:from_list([{maps:get(id, D), D} || D <- Devs]),
+    ?assertEqual(<<"intel-npu">>, maps:get(family, maps:get(<<"01">>, ById))),
+    ?assertEqual(1950000, maps:get(max_freq_khz, maps:get(<<"01">>, ById))),
+    ?assertEqual(<<"intel-npu">>, maps:get(family, maps:get(<<"02">>, ById))),
+    ?assertEqual(<<"amd-xdna">>, maps:get(family, maps:get(<<"03">>, ById))),
+    ?assertEqual(<<"qualcomm-ai">>, maps:get(family, maps:get(<<"04">>, ById))),
+    ?assertEqual(<<"habana">>, maps:get(family, maps:get(<<"05">>, ById))),
+    ?assertEqual(<<"goya">>, maps:get(model, maps:get(<<"05">>, ById))),
+    ?assertEqual(<<"gaudi">>, maps:get(family, maps:get(<<"06">>, ById))),
+    ?assertEqual(<<"hailo-15">>, maps:get(family, maps:get(<<"07">>, ById))),
+    ?assertEqual(<<"metis">>, maps:get(family, maps:get(<<"08">>, ById))),
+    ?assertEqual(<<"Axelera">>, maps:get(vendor, maps:get(<<"08">>, ById))),
+    ?assertEqual(<<"wormhole">>, maps:get(family, maps:get(<<"09">>, ById))),
+    ?assertEqual(<<"Tenstorrent">>, maps:get(vendor, maps:get(<<"09">>, ById))),
+    ?assertEqual(<<"blackhole">>, maps:get(family, maps:get(<<"10">>, ById))),
+    ?assertEqual(<<"memryx">>, maps:get(family, maps:get(<<"11">>, ById))),
+    ?assertEqual(<<"movidius">>, maps:get(family, maps:get(<<"12">>, ById))),
+    ?assertEqual(needs_firmware, maps:get(state, maps:get(<<"12">>, ById))),
+    ?assertEqual(<<"rknpu">>, maps:get(family, maps:get(<<"13">>, ById))),
+    %% Non-remoteproc qcom,* compatible must NOT be misclassified as hexagon.
+    ?assertNot(maps:is_key(family, maps:get(<<"14">>, ById))),
+
+    %% Verify PCI allowlist rejects 0x1f9d:0x0100 and accepts real Axelera (0x1100) + Tenstorrent (0x401e)
+    %% plus 1-byte revision-id CFData parsing.
+    AllowIoreg = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o pci-invalid-axelera@0  <class IOPCIDevice, id 0x100000701>\n"
+        "      {\n"
+        "        \"vendor-id\" = <9d1f0000>\n"
+        "        \"device-id\" = <00010000>\n"
+        "        \"class-code\" = <00001200>\n"
+        "      }\n"
+        "  +-o pci-metis@1  <class IOPCIDevice, id 0x100000702>\n"
+        "      {\n"
+        "        \"vendor-id\" = <9d1f0000>\n"
+        "        \"device-id\" = <00110000>\n"
+        "        \"revision-id\" = <02>\n"
+        "        \"class-code\" = <00001200>\n"
+        "      }\n"
+        "  +-o pci-tt@2  <class IOPCIDevice, id 0x100000703>\n"
+        "      {\n"
+        "        \"vendor-id\" = <521e0000>\n"
+        "        \"device-id\" = <1e400000>\n"
+        "        \"class-code\" = <00001200>\n"
+        "      }\n"
+    >>,
+    ParsedAllow = silico_npu_darwin_pure:parse_ioreg_pci(AllowIoreg),
+    ?assertEqual(2, length(ParsedAllow)),
+    [NormMetis, NormTt] = maps:get(devices, silico_npu:normalize_raw(#{
+        os => macos, arch => aarch64, raw_devices => ParsedAllow
+    }, pure_erlang)),
+    ?assertEqual(<<"metis">>, maps:get(family, NormMetis)),
+    ?assertEqual(2, maps:get(revision, maps:get(pci, NormMetis))),
+    ?assertEqual(<<"wormhole">>, maps:get(family, NormTt)).
+
 nested_symlink_realpath_test() ->
     %% Mirrors Linux /sys/class/hailo_chardev/hailo0/device where BOTH hailo0 and device are symlinks.
     TmpRoot = filename:join(tmp_base_dir(), "silico_npu_symlink_" ++ integer_to_list(erlang:unique_integer([positive]))),

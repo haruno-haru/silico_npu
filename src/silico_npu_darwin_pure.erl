@@ -25,16 +25,21 @@ probe_raw() ->
                 true ->
                     Host = silico_npu_normalize:detect_host(),
                     KernelRel = read_uname_release(),
-                    PmgrFreq =
-                        case run_cmd(?IOREG_PATH, ["-r", "-n", "pmgr", "-d", "1", "-l", "-w", "0"]) of
-                            {ok, PmgrBin} -> parse_ioreg_pmgr_ane_freq(PmgrBin);
-                            _ -> undefined
-                        end,
                     {AneDevs, W1, C1} =
                         case run_cmd(?IOREG_PATH, ["-t", "-r", "-c", "H11ANEIn", "-d", "1", "-w", "0"]) of
                             {ok, Bin1} ->
-                                {ParentMap, Wp, Cp} = fetch_ane_parents(Bin1),
-                                {parse_ioreg_ane(Bin1, PmgrFreq, ParentMap), Wp, Cp};
+                                case split_ioreg_blocks(Bin1, <<"H11ANEIn">>) of
+                                    [] ->
+                                        {[], [], true};
+                                    _ ->
+                                        PmgrFreq =
+                                            case run_cmd(?IOREG_PATH, ["-r", "-n", "pmgr", "-d", "1", "-l", "-w", "0"]) of
+                                                {ok, PmgrBin} -> parse_ioreg_pmgr_ane_freq(PmgrBin);
+                                                _ -> undefined
+                                            end,
+                                        {ParentMap, Wp, Cp} = fetch_ane_parents(Bin1),
+                                        {parse_ioreg_ane(Bin1, PmgrFreq, ParentMap), Wp, Cp}
+                                end;
                             {error, _} ->
                                 {[], [<<"ioreg_ane_probe_failed">>], false}
                         end,
@@ -771,21 +776,23 @@ take_digits(_, Acc) ->
 
 is_known_npu_usb(16#1a6e, 16#089a) -> true;
 is_known_npu_usb(16#18d1, 16#9302) -> true;
+is_known_npu_usb(16#03e7, 16#2150) -> true;
 is_known_npu_usb(16#03e7, 16#2485) -> true;
 is_known_npu_usb(16#03e7, 16#f63b) -> true;
 is_known_npu_usb(16#2207, 16#1808) -> true;
 is_known_npu_usb(_, _) -> false.
 
-is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4 -> true;
+is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4; D =:= 16#43a2; D =:= 16#26a2 -> true;
 is_known_npu_pci(16#1ac1, 16#089a, _) -> true;
 is_known_npu_pci(16#1ae0, 16#0027, S) when S =:= 16#004e; S =:= 16#004f -> true;
 is_known_npu_pci(16#1ae0, D, _) when D =:= 16#005e; D =:= 16#0062; D =:= 16#0063; D =:= 16#006f; D =:= 16#0076 -> true;
-is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e -> true;
-is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0 -> true;
-is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080 -> true;
-is_known_npu_pci(16#1fe9, 16#0100, _) -> true;
-is_known_npu_pci(16#1f9d, 16#0100, _) -> true;
-is_known_npu_pci(16#1da3, D, _) when D =:= 16#1000; D =:= 16#1020; D =:= 16#1060 -> true;
+is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e; D =:= 16#fd3e; D =:= 16#d71d -> true;
+is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0; D =:= 16#17f2; D =:= 16#17f3; D =:= 16#1b0b; D =:= 16#1b0c -> true;
+is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080; D =:= 16#a110; D =:= 16#a111 -> true;
+is_known_npu_pci(16#1fe9, D, _) when D =:= 16#0100; D =:= 16#0101 -> true;
+is_known_npu_pci(16#1f9d, D, _) when D =:= 16#1100; D =:= 16#11aa; D =:= 16#0001 -> true;
+is_known_npu_pci(16#1da3, D, _) when D =:= 16#0001; D =:= 16#1000; D =:= 16#1010; D =:= 16#1020; D =:= 16#1060; D =:= 16#1061; D =:= 16#1062; D =:= 16#1063 -> true;
+is_known_npu_pci(16#1e52, D, _) when D =:= 16#faca; D =:= 16#401e; D =:= 16#b140 -> true;
 is_known_npu_pci(16#1d87, 16#1808, _) -> true;
 is_known_npu_pci(_, _, _) -> false.
 

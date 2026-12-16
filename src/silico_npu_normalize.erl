@@ -286,6 +286,8 @@ classify_by_usb(#{vendor_id := 16#1a6e, product_id := 16#089a}) ->
     {ok, {<<"Google">>, <<"edge-tpu">>, <<"usb-accelerator">>, needs_firmware}};
 classify_by_usb(#{vendor_id := 16#18d1, product_id := 16#9302}) ->
     {ok, {<<"Google">>, <<"edge-tpu">>, <<"usb-accelerator">>, ready}};
+classify_by_usb(#{vendor_id := 16#03e7, product_id := 16#2150}) ->
+    {ok, {<<"Intel">>, <<"movidius">>, undefined, needs_firmware}};
 classify_by_usb(#{vendor_id := 16#03e7, product_id := 16#2485}) ->
     {ok, {<<"Intel">>, <<"movidius">>, undefined, needs_firmware}};
 classify_by_usb(#{vendor_id := 16#03e7, product_id := 16#f63b}) ->
@@ -300,6 +302,8 @@ classify_by_pci(#{vendor_id := 16#1e60, device_id := 16#2864}) ->
     {ok, {<<"Hailo">>, <<"hailo-8">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#1e60, device_id := 16#45c4}) ->
     {ok, {<<"Hailo">>, <<"hailo-10">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1e60, device_id := 16#43a2}) ->
+    {ok, {<<"Hailo">>, <<"hailo-15">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#1e60}) ->
     {ok, {<<"Hailo">>, <<"hailo">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#1ac1, device_id := 16#089a}) ->
@@ -321,20 +325,32 @@ classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#006f}) ->
 classify_by_pci(#{vendor_id := 16#1ae0, device_id := 16#0076}) ->
     {ok, {<<"Google">>, <<"cloud-tpu">>, <<"tpu-7x">>, unknown}};
 classify_by_pci(#{vendor_id := 16#8086, device_id := D})
-  when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e ->
+  when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e; D =:= 16#fd3e; D =:= 16#d71d ->
     {ok, {<<"Intel">>, <<"intel-npu">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#1022, device_id := D})
-  when D =:= 16#1502; D =:= 16#17f0 ->
+  when D =:= 16#1502; D =:= 16#17f0; D =:= 16#17f2; D =:= 16#17f3; D =:= 16#1b0b; D =:= 16#1b0c ->
     {ok, {<<"AMD">>, <<"amd-xdna">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#17cb, device_id := D})
-  when D =:= 16#a100; D =:= 16#a080 ->
+  when D =:= 16#a100; D =:= 16#a080; D =:= 16#a110; D =:= 16#a111 ->
     {ok, {<<"Qualcomm">>, <<"qualcomm-ai">>, undefined, unknown}};
-classify_by_pci(#{vendor_id := 16#1fe9, device_id := 16#0100}) ->
+classify_by_pci(#{vendor_id := 16#1fe9, device_id := D})
+  when D =:= 16#0100; D =:= 16#0101 ->
     {ok, {<<"MemryX">>, <<"memryx">>, undefined, unknown}};
-classify_by_pci(#{vendor_id := 16#1f9d, device_id := 16#0100}) ->
+classify_by_pci(#{vendor_id := 16#1f9d, device_id := D})
+  when D =:= 16#1100; D =:= 16#11aa; D =:= 16#0001 ->
     {ok, {<<"Axelera">>, <<"metis">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1da3, device_id := 16#0001}) ->
+    {ok, {<<"Intel">>, <<"habana">>, <<"goya">>, unknown}};
 classify_by_pci(#{vendor_id := 16#1da3}) ->
     {ok, {<<"Intel">>, <<"gaudi">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1e52, device_id := 16#faca}) ->
+    {ok, {<<"Tenstorrent">>, <<"grayskull">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1e52, device_id := 16#401e}) ->
+    {ok, {<<"Tenstorrent">>, <<"wormhole">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1e52, device_id := 16#b140}) ->
+    {ok, {<<"Tenstorrent">>, <<"blackhole">>, undefined, unknown}};
+classify_by_pci(#{vendor_id := 16#1e52}) ->
+    {ok, {<<"Tenstorrent">>, <<"tenstorrent">>, undefined, unknown}};
 classify_by_pci(#{vendor_id := 16#1d87, device_id := 16#1808}) ->
     {ok, {<<"Rockchip">>, <<"rknpu">>, undefined, unknown}};
 classify_by_pci(_) ->
@@ -347,6 +363,8 @@ classify_by_driver_and_fw(_Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
         <<"RKNPU">> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
         <<"hailo">> -> {<<"Hailo">>, <<"hailo">>, undefined, unknown};
         <<"hailo_pci">> -> {<<"Hailo">>, <<"hailo">>, undefined, unknown};
+        <<"hailo1x">> -> {<<"Hailo">>, <<"hailo">>, undefined, unknown};
+        <<"hailo1x_pci">> -> {<<"Hailo">>, <<"hailo">>, undefined, unknown};
         <<"apex">> -> {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
         <<"armchina">> -> {<<"Arm China">>, <<"zhouyi">>, undefined, unknown};
         <<"intel_vpu">> -> {<<"Intel">>, <<"intel-npu">>, undefined, unknown};
@@ -354,6 +372,11 @@ classify_by_driver_and_fw(_Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
         <<"qaic">> -> {<<"Qualcomm">>, <<"qualcomm-ai">>, undefined, unknown};
         <<"ethosu">> -> {<<"Arm">>, <<"ethos-u">>, undefined, unknown};
         <<"habanalabs">> -> {<<"Intel">>, <<"gaudi">>, undefined, unknown};
+        <<"axl">> -> {<<"Axelera">>, <<"metis">>, undefined, unknown};
+        <<"metis">> -> {<<"Axelera">>, <<"metis">>, undefined, unknown};
+        <<"memx_cascade_plus_pcie">> -> {<<"MemryX">>, <<"memryx">>, undefined, unknown};
+        <<"memx_pcie_ai_chip">> -> {<<"MemryX">>, <<"memryx">>, undefined, unknown};
+        <<"tenstorrent">> -> {<<"Tenstorrent">>, <<"tenstorrent">>, undefined, unknown};
         _ ->
             classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName)
     end.
@@ -369,7 +392,6 @@ classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName) ->
                 _ ->
                     case DtCompat of
                         <<"rockchip,", _/binary>> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
-                        <<"qcom,", _/binary>> -> {<<"Qualcomm">>, <<"hexagon">>, undefined, unknown};
                         <<"arm,ethos-u", _/binary>> -> {<<"Arm">>, <<"ethos-u">>, undefined, unknown};
                         _ -> {undefined, undefined, undefined, unknown}
                     end

@@ -16,18 +16,27 @@ probe_raw() ->
                     KernelRel = read_trimmed("/proc/sys/kernel/osrelease"),
                     {Devs1, W1, C1} = probe_accel(),
                     {Devs2, W2, C2} = probe_hailo(),
-                    {Devs3, W3, C3} = probe_apex(),
+                    {Devs2b, W2b, C2b} = probe_chardev_class("hailo1x", none, false, true),
+                    {Devs3, W3, C3} = probe_chardev_class("apex", none, false, false),
+                    {Devs3b, W3b, C3b} = probe_chardev_class("tenstorrent", none, true, false),
+                    {Devs3c, W3c, C3c} = probe_chardev_class("metis", none, false, false),
+                    {Devs3d, W3d, C3d} = probe_chardev_class("memx_pcie", none, false, false),
+                    {Devs3e, W3e, C3e} = probe_chardev_class("habanalabs", "hl_controlD", false, false),
+                    {Devs3f, W3f, C3f} = probe_rknpu_bsp(),
                     {Devs4, W4, C4} = probe_armchina_aipu(),
                     {Devs5, W5, C5} = probe_remoteproc_cdsp(),
                     {Devs6, W6, C6} = probe_pci_allowlist(),
                     {Devs7, W7, C7} = probe_usb_allowlist(),
-                    Complete = C1 andalso C2 andalso C3 andalso C4 andalso C5 andalso C6 andalso C7,
+                    Complete = lists:all(
+                        fun(X) -> X end,
+                        [C1, C2, C2b, C3, C3b, C3c, C3d, C3e, C3f, C4, C5, C6, C7]
+                    ),
                     Base = #{
                         os => maps:get(os, Host),
                         arch => maps:get(arch, Host),
                         complete => Complete,
-                        warnings => W1 ++ W2 ++ W3 ++ W4 ++ W5 ++ W6 ++ W7,
-                        raw_devices => Devs1 ++ Devs2 ++ Devs3 ++ Devs4 ++ Devs5 ++ Devs6 ++ Devs7
+                        warnings => lists:append([W1, W2, W2b, W3, W3b, W3c, W3d, W3e, W3f, W4, W5, W6, W7]),
+                        raw_devices => lists:append([Devs1, Devs2, Devs2b, Devs3, Devs3b, Devs3c, Devs3d, Devs3e, Devs3f, Devs4, Devs5, Devs6, Devs7])
                     },
                     {ok, maybe_put(Base, kernel_release, KernelRel)}
             end;
@@ -39,60 +48,61 @@ probe_raw() ->
 
 probe_accel() ->
     list_dir_fold("/sys/class/accel", <<"accel">>, fun(Name, {DAcc, WAcc}) ->
-        CDir = "/sys/class/accel/" ++ Name,
-        case resolve_class_phys_dir(CDir) of
-            error ->
-                {DAcc, [<<"vanished_sysfs_device:accel">> | WAcc]};
-            {ok, PhysDir} ->
-                DevNode = resolve_accel_dev_node(Name),
-                {DevAccess, WNew} = check_dev_node(DevNode),
-                {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
-                {Drv, DrvVer} = read_driver_and_version(PhysDir),
-                Groups0 = read_iommu_groups(PhysDir),
-                DfMap = read_devfreq(PhysDir),
-                Details0 = add_dev_major_minor(CDir, #{<<"linux.subsystem">> => <<"accel">>}),
-                Details1 = maybe_put_bin(Details0, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
-                Details2 = maybe_put_bin(Details1, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
-                {DrvF, DrvVerF, CoresOpt, GroupsF, Claimed, DetailsF} =
-                    case {Drv, maps:get(<<"linux.modalias">>, Details2, undefined)} of
-                        {undefined, <<"platform:rknn">>} ->
-                            enrich_rocket_rknn(Groups0, Details2);
-                        _ ->
-                            {Drv, DrvVer, undefined, Groups0, [], Details2}
-                    end,
-                Dev0 = maps:merge(DfMap, #{
-                    id => list_to_binary(PhysDir),
-                    name => list_to_binary(Name),
-                    bus => Bus,
-                    phase => 1,
-                    state => ready,
-                    iommu_groups => GroupsF,
-                    claimed_paths => Claimed,
-                    details => DetailsF
-                }),
-                Dev1 = maps:merge(Dev0, DevAccess),
-                Dev2 = maybe_put(Dev1, driver, DrvF),
-                Dev3 = maybe_put(Dev2, driver_version, DrvVerF),
-                Dev4 = maybe_put(Dev3, cores, CoresOpt),
-                Dev5 = maybe_put(Dev4, pci, PciMap),
-                Dev6 = maybe_put(Dev5, numa_node, Numa),
-                {[Dev6 | DAcc], WNew ++ WAcc}
+        case lists:prefix("accel_controlD", Name) of
+            true ->
+                {DAcc, WAcc};
+            false ->
+                CDir = "/sys/class/accel/" ++ Name,
+                case resolve_class_phys_dir(CDir) of
+                    error ->
+                        {DAcc, [<<"vanished_sysfs_device:accel">> | WAcc]};
+                    {ok, PhysDir} ->
+                        DevNode = resolve_accel_dev_node(Name),
+                        {DevAccess, WNew} = check_dev_node(DevNode),
+                        {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        Groups0 = read_iommu_groups(PhysDir),
+                        FreqMap =
+                            case read_devfreq(PhysDir) of
+                                M when map_size(M) > 0 -> M;
+                                _ -> read_ivpu_freq(PhysDir)
+                            end,
+                        Details0 = add_dev_major_minor(CDir, #{<<"linux.subsystem">> => <<"accel">>}),
+                        Details1 = maybe_put_bin(Details0, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+                        Details2 = maybe_put_bin(Details1, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
+                        {DrvF, DrvVerF, CoresOpt, GroupsF, Claimed, DetailsF} =
+                            case {Drv, maps:get(<<"linux.modalias">>, Details2, undefined)} of
+                                {undefined, <<"platform:rknn">>} ->
+                                    enrich_rocket_rknn(Groups0, Details2);
+                                _ ->
+                                    {Drv, DrvVer, undefined, Groups0, [], Details2}
+                            end,
+                        Dev0 = maps:merge(FreqMap, #{
+                            id => list_to_binary(PhysDir),
+                            name => list_to_binary(Name),
+                            bus => Bus,
+                            phase => 1,
+                            state => ready,
+                            iommu_groups => GroupsF,
+                            claimed_paths => Claimed,
+                            details => DetailsF
+                        }),
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, driver, DrvF),
+                        Dev3 = maybe_put(Dev2, driver_version, DrvVerF),
+                        Dev4 = maybe_put(Dev3, cores, CoresOpt),
+                        Dev5 = maybe_put(Dev4, pci, PciMap),
+                        Dev6 = maybe_put(Dev5, numa_node, Numa),
+                        {[Dev6 | DAcc], WNew ++ WAcc}
+                end
         end
     end).
 
 enrich_rocket_rknn(Groups0, Details0) ->
-    Candidates = [
-        {"/sys/bus/platform/drivers/rocket", <<"rocket">>},
-        {"/sys/bus/platform/drivers/rknpu", <<"rknpu">>}
-    ],
-    enrich_rocket_rknn_loop(Candidates, Groups0, Details0).
-
-enrich_rocket_rknn_loop([], Groups0, Details0) ->
-    {undefined, undefined, undefined, Groups0, [], Details0};
-enrich_rocket_rknn_loop([{Dir, DrvName} | Rest], Groups0, Details0) ->
+    Dir = "/sys/bus/platform/drivers/rocket",
     case list_dir_entries(Dir) of
         [] ->
-            enrich_rocket_rknn_loop(Rest, Groups0, Details0);
+            {undefined, undefined, undefined, Groups0, [], Details0};
         Entries ->
             CoreEntries = [
                 E || E <- Entries,
@@ -119,7 +129,7 @@ enrich_rocket_rknn_loop([{Dir, DrvName} | Rest], Groups0, Details0) ->
             ),
             case length(CoreNames) of
                 0 ->
-                    enrich_rocket_rknn_loop(Rest, Groups0, Details0);
+                    {undefined, undefined, undefined, Groups0, [], Details0};
                 Cnt ->
                     DrvVer = read_trimmed(Dir ++ "/module/version"),
                     Details1 = Details0#{<<"linux.core_nodes">> => CoreNames},
@@ -128,7 +138,7 @@ enrich_rocket_rknn_loop([{Dir, DrvName} | Rest], Groups0, Details0) ->
                             true -> Details1;
                             false -> maybe_put_bin(Details1, <<"dt.compatible">>, CompatOpt)
                         end,
-                    {DrvName, DrvVer, Cnt, Groups, Claimed, Details2}
+                    {<<"rocket">>, DrvVer, Cnt, Groups, Claimed, Details2}
             end
     end.
 
@@ -164,32 +174,115 @@ probe_hailo() ->
         end
     end).
 
-probe_apex() ->
-    list_dir_fold("/sys/class/apex", <<"apex">>, fun(Name, {DAcc, WAcc}) ->
-        CDir = "/sys/class/apex/" ++ Name,
-        case resolve_class_phys_dir(CDir) of
-            error ->
+probe_chardev_class(ClassName, SkipPrefix, BangToSlash, ReadHailoDevId) ->
+    ClassBin = list_to_binary(ClassName),
+    ClassRoot = "/sys/class/" ++ ClassName,
+    list_dir_fold(ClassRoot, ClassBin, fun(Name, {DAcc, WAcc}) ->
+        Skip = (SkipPrefix =/= none) andalso lists:prefix(SkipPrefix, Name),
+        case Skip of
+            true ->
                 {DAcc, WAcc};
-            {ok, PhysDir} ->
-                {DevAccess, WNew} = check_dev_node("/dev/" ++ Name),
-                {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
-                {Drv, DrvVer} = read_driver_and_version(PhysDir),
-                Details0 = add_dev_major_minor(CDir, #{<<"linux.subsystem">> => <<"apex">>}),
-                Dev0 = #{
-                    id => list_to_binary(PhysDir),
-                    name => list_to_binary(Name),
-                    bus => Bus,
-                    phase => 1,
-                    state => ready,
-                    iommu_groups => read_iommu_groups(PhysDir),
-                    details => Details0
-                },
-                Dev1 = maps:merge(Dev0, DevAccess),
-                Dev2 = maybe_put(Dev1, driver, Drv),
-                Dev3 = maybe_put(Dev2, driver_version, DrvVer),
-                Dev4 = maybe_put(Dev3, pci, PciMap),
-                Dev5 = maybe_put(Dev4, numa_node, Numa),
-                {[Dev5 | DAcc], WNew ++ WAcc}
+            false ->
+                CDir = ClassRoot ++ "/" ++ Name,
+                case resolve_class_phys_dir(CDir) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        DevRel =
+                            case BangToSlash of
+                                true -> [case C of $! -> $/; _ -> C end || C <- Name];
+                                false -> Name
+                            end,
+                        {DevAccess, WNew} = check_dev_node("/dev/" ++ DevRel),
+                        {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        Details0 = add_dev_major_minor(CDir, #{<<"linux.subsystem">> => ClassBin}),
+                        Details1 =
+                            case ReadHailoDevId of
+                                true -> maybe_put_bin(Details0, <<"hailo.device_id">>, read_trimmed(CDir ++ "/device_id"));
+                                false -> Details0
+                            end,
+                        Dev0 = #{
+                            id => list_to_binary(PhysDir),
+                            name => list_to_binary(Name),
+                            bus => Bus,
+                            phase => 1,
+                            state => ready,
+                            iommu_groups => read_iommu_groups(PhysDir),
+                            details => Details1
+                        },
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, driver, Drv),
+                        Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+                        Dev4 = maybe_put(Dev3, pci, PciMap),
+                        Dev5 = maybe_put(Dev4, numa_node, Numa),
+                        {[Dev5 | DAcc], WNew ++ WAcc}
+                end
+        end
+    end).
+
+find_drm_render_node_for_phys(PhysDir) ->
+    Matches = lists:filter(
+        fun(Entry) ->
+            lists:prefix("renderD", Entry) andalso
+                resolve_sysfs_realpath("/sys/class/drm/" ++ Entry ++ "/device") =:= {ok, PhysDir}
+        end,
+        list_dir_entries("/sys/class/drm")
+    ),
+    case lists:sort(Matches) of
+        [First | _] -> {ok, First};
+        [] -> error
+    end.
+
+probe_rknpu_bsp() ->
+    Dir = "/sys/bus/platform/drivers/RKNPU",
+    list_dir_fold(Dir, <<"RKNPU">>, fun(Entry, {DAcc, WAcc}) ->
+        EntryPath = Dir ++ "/" ++ Entry,
+        case Entry =:= "module" orelse not is_sysfs_device_symlink(EntryPath) of
+            true ->
+                {DAcc, WAcc};
+            false ->
+                case resolve_sysfs_realpath(EntryPath) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        {NameBin, SubsysBin, DevAccess, WNew, Details0} =
+                            case find_drm_render_node_for_phys(PhysDir) of
+                                {ok, RenderName} ->
+                                    {DA, WN} = check_dev_node("/dev/dri/" ++ RenderName),
+                                    D0 = add_dev_major_minor("/sys/class/drm/" ++ RenderName, #{<<"linux.subsystem">> => <<"drm">>}),
+                                    {list_to_binary(RenderName), <<"drm">>, DA, WN, D0};
+                                error ->
+                                    case file:read_link_info("/dev/rknpu", [raw]) of
+                                        {ok, _} ->
+                                            {DA, WN} = check_dev_node("/dev/rknpu"),
+                                            D0 = add_dev_major_minor("/sys/class/misc/rknpu", #{<<"linux.subsystem">> => <<"misc">>}),
+                                            {<<"rknpu">>, <<"misc">>, DA, WN, D0};
+                                        {error, _} ->
+                                            {DA, WN} = check_dev_node("/dev/rknpu"),
+                                            {list_to_binary(Entry), <<"platform">>, DA, WN, #{<<"linux.subsystem">> => <<"platform">>}}
+                                    end
+                            end,
+                        _ = SubsysBin,
+                        {Drv, DrvVer} = read_driver_and_version(PhysDir),
+                        DfMap = read_devfreq(PhysDir),
+                        Details1 = maybe_put_bin(Details0, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+                        Details2 = maybe_put_bin(Details1, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
+                        Dev0 = maps:merge(DfMap, #{
+                            id => list_to_binary(PhysDir),
+                            name => NameBin,
+                            bus => soc,
+                            phase => 1,
+                            state => ready,
+                            iommu_groups => read_iommu_groups(PhysDir),
+                            details => Details2
+                        }),
+                        Dev1 = maps:merge(Dev0, DevAccess),
+                        Dev2 = maybe_put(Dev1, driver, Drv),
+                        Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+                        Dev4 = maybe_put(Dev3, numa_node, read_numa_node(PhysDir)),
+                        {[Dev4 | DAcc], WNew ++ WAcc}
+                end
         end
     end).
 
@@ -274,8 +367,16 @@ probe_remoteproc_cdsp() ->
                                         _ -> unknown
                                     end,
                                 {Drv, DrvVer} = read_driver_and_version(PhysDir),
-                                {DevAccess, WNew} = check_dev_node("/dev/fastrpc-" ++ RName),
+                                PrimaryPath = "/dev/fastrpc-" ++ RName,
                                 SecPath = "/dev/fastrpc-" ++ RName ++ "-secure",
+                                HasPrimary = element(1, file:read_link_info(PrimaryPath, [raw])) =:= ok,
+                                HasSec = element(1, file:read_link_info(SecPath, [raw])) =:= ok,
+                                {DevAccess, WNew} =
+                                    case {HasPrimary, HasSec} of
+                                        {true, _} -> check_dev_node(PrimaryPath);
+                                        {false, true} -> check_dev_node(SecPath);
+                                        {false, false} -> check_dev_node(PrimaryPath)
+                                    end,
                                 Details0 = #{
                                     <<"linux.subsystem">> => <<"remoteproc">>,
                                     <<"remoteproc.name">> => RNameBin
@@ -284,9 +385,9 @@ probe_remoteproc_cdsp() ->
                                 Details2 = maybe_put_bin(Details1, <<"remoteproc.firmware">>, read_trimmed(RDir ++ "/firmware")),
                                 Details3 = maybe_put_bin(Details2, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
                                 Details4 =
-                                    case file:read_link_info(SecPath, [raw]) of
-                                        {ok, _} -> Details3#{<<"fastrpc.secure_device_path">> => list_to_binary(SecPath)};
-                                        _ -> Details3
+                                    case HasSec of
+                                        true -> Details3#{<<"fastrpc.secure_device_path">> => list_to_binary(SecPath)};
+                                        false -> Details3
                                     end,
                                 Dev0 = #{
                                     id => list_to_binary(PhysDir),
@@ -351,12 +452,48 @@ probe_pci_allowlist() ->
         end
     end).
 
-maybe_cloud_tpu_vfio(16#1ae0, Did, <<"vfio-pci">>, [Gid | _], PhysDir)
+maybe_cloud_tpu_vfio(16#1ae0, Did, <<"vfio-pci">>, Groups, PhysDir)
   when Did =:= 16#0062; Did =:= 16#0063; Did =:= 16#006f; Did =:= 16#0076 ->
-    VfioNode = "/dev/vfio/" ++ integer_to_list(Gid),
+    BestVdev =
+        case lists:sort([E || E <- list_dir_entries(PhysDir ++ "/vfio-dev"), hd(E) =/= $.]) of
+            [First | _] -> First;
+            [] -> undefined
+        end,
+    VDetails =
+        case BestVdev of
+            undefined -> #{};
+            V -> #{<<"linux.vfio_device">> => list_to_binary(V)}
+        end,
+    LegacyNode =
+        case Groups of
+            [Gid | _] ->
+                Std = "/dev/vfio/" ++ integer_to_list(Gid),
+                NoIommu = "/dev/vfio/noiommu-" ++ integer_to_list(Gid),
+                case file:read_link_info(Std, [raw]) of
+                    {ok, _} -> {found, Std};
+                    {error, _} ->
+                        case file:read_link_info(NoIommu, [raw]) of
+                            {ok, _} -> {found, NoIommu};
+                            {error, _} -> {missing, Std}
+                        end
+                end;
+            [] ->
+                none
+        end,
+    CdevNode =
+        case BestVdev of
+            undefined ->
+                none;
+            V2 ->
+                CP = "/dev/vfio/devices/" ++ V2,
+                case file:read_link_info(CP, [raw]) of
+                    {ok, _} -> {found, CP, lists:prefix("noiommu-", V2)};
+                    {error, _} -> {missing, CP}
+                end
+        end,
     {Fields, Warnings} =
-        case file:read_link_info(VfioNode, [raw]) of
-            {ok, _} ->
+        case {LegacyNode, CdevNode} of
+            {{found, VfioNode}, _} ->
                 GrpRw = is_dev_rw(VfioNode),
                 {CtlRw, CtlWarn} =
                     case file:read_link_info("/dev/vfio/vfio", [raw]) of
@@ -368,13 +505,29 @@ maybe_cloud_tpu_vfio(16#1ae0, Did, <<"vfio-pci">>, [Gid | _], PhysDir)
                     accessible => GrpRw andalso CtlRw,
                     state => ready
                 }, CtlWarn};
-            {error, _} ->
-                {#{}, [list_to_binary("missing_device_node:" ++ VfioNode)]}
-        end,
-    VDetails =
-        case lists:sort([E || E <- list_dir_entries(PhysDir ++ "/vfio-dev"), hd(E) =/= $.]) of
-            [First | _] -> #{<<"linux.vfio_device">> => list_to_binary(First)};
-            [] -> #{}
+            {_, {found, CdevPath, IsNoIommuCdev}} ->
+                DevRw = is_dev_rw(CdevPath),
+                {IommuRw, IommuWarn} =
+                    case IsNoIommuCdev of
+                        true ->
+                            {true, []};
+                        false ->
+                            case file:read_link_info("/dev/iommu", [raw]) of
+                                {ok, _} -> {is_dev_rw("/dev/iommu"), []};
+                                {error, _} -> {false, [<<"missing_device_node:/dev/iommu">>]}
+                            end
+                    end,
+                {#{
+                    device_path => list_to_binary(CdevPath),
+                    accessible => DevRw andalso IommuRw,
+                    state => ready
+                }, IommuWarn};
+            {{missing, MissingLegacy}, _} ->
+                {#{}, [list_to_binary("missing_device_node:" ++ MissingLegacy)]};
+            {_, {missing, MissingCdev}} ->
+                {#{}, [list_to_binary("missing_device_node:" ++ MissingCdev)]};
+            _ ->
+                {#{}, []}
         end,
     {Fields, VDetails, Warnings};
 maybe_cloud_tpu_vfio(_, _, _, _, _) ->
@@ -445,21 +598,23 @@ is_qcom_cdsp_name(_) ->
 
 is_known_npu_usb(16#1a6e, 16#089a) -> true;
 is_known_npu_usb(16#18d1, 16#9302) -> true;
+is_known_npu_usb(16#03e7, 16#2150) -> true;
 is_known_npu_usb(16#03e7, 16#2485) -> true;
 is_known_npu_usb(16#03e7, 16#f63b) -> true;
 is_known_npu_usb(16#2207, 16#1808) -> true;
 is_known_npu_usb(_, _) -> false.
 
-is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4 -> true;
+is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4; D =:= 16#43a2; D =:= 16#26a2 -> true;
 is_known_npu_pci(16#1ac1, 16#089a, _) -> true;
 is_known_npu_pci(16#1ae0, 16#0027, S) when S =:= 16#004e; S =:= 16#004f -> true;
 is_known_npu_pci(16#1ae0, D, _) when D =:= 16#005e; D =:= 16#0062; D =:= 16#0063; D =:= 16#006f; D =:= 16#0076 -> true;
-is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e -> true;
-is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0 -> true;
-is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080 -> true;
-is_known_npu_pci(16#1fe9, 16#0100, _) -> true;
-is_known_npu_pci(16#1f9d, 16#0100, _) -> true;
-is_known_npu_pci(16#1da3, D, _) when D =:= 16#1000; D =:= 16#1020; D =:= 16#1060 -> true;
+is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e; D =:= 16#fd3e; D =:= 16#d71d -> true;
+is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0; D =:= 16#17f2; D =:= 16#17f3; D =:= 16#1b0b; D =:= 16#1b0c -> true;
+is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080; D =:= 16#a110; D =:= 16#a111 -> true;
+is_known_npu_pci(16#1fe9, D, _) when D =:= 16#0100; D =:= 16#0101 -> true;
+is_known_npu_pci(16#1f9d, D, _) when D =:= 16#1100; D =:= 16#11aa; D =:= 16#0001 -> true;
+is_known_npu_pci(16#1da3, D, _) when D =:= 16#0001; D =:= 16#1000; D =:= 16#1010; D =:= 16#1020; D =:= 16#1060; D =:= 16#1061; D =:= 16#1062; D =:= 16#1063 -> true;
+is_known_npu_pci(16#1e52, D, _) when D =:= 16#faca; D =:= 16#401e; D =:= 16#b140 -> true;
 is_known_npu_pci(16#1d87, 16#1808, _) -> true;
 is_known_npu_pci(_, _, _) -> false.
 
@@ -565,8 +720,8 @@ read_pci_info(PciDir) ->
     Pci2 = maybe_put(Pci1, device_id, read_hex_u16(PciDir ++ "/device")),
     Pci3 = maybe_put(Pci2, subsystem_vendor_id, read_hex_u16(PciDir ++ "/subsystem_vendor")),
     Pci4 = maybe_put(Pci3, subsystem_device_id, read_hex_u16(PciDir ++ "/subsystem_device")),
-    Pci5 = maybe_put(Pci4, revision, read_hex_u32(PciDir ++ "/revision")),
-    Pci6 = maybe_put(Pci5, pci_class, read_hex_u32(PciDir ++ "/class")),
+    Pci5 = maybe_put(Pci4, revision, mask_opt_int(read_hex_u32(PciDir ++ "/revision"), 16#ff)),
+    Pci6 = maybe_put(Pci5, pci_class, mask_opt_int(read_hex_u32(PciDir ++ "/class"), 16#ffffff)),
     Pci7 = maybe_put(Pci6, current_link_speed_raw, read_trimmed(PciDir ++ "/current_link_speed")),
     Pci8 = maybe_put(Pci7, current_link_width, read_pci_link_width(PciDir ++ "/current_link_width")),
     Pci9 = maybe_put(Pci8, max_link_speed_raw, read_trimmed(PciDir ++ "/max_link_speed")),
@@ -609,7 +764,7 @@ read_iommu_groups(PhysDir) ->
 
 read_devfreq(PhysDir) ->
     DfRoot = PhysDir ++ "/devfreq",
-    case list_dir_entries(DfRoot) of
+    case lists:sort(list_dir_entries(DfRoot)) of
         [] ->
             #{};
         [First | _] ->
@@ -638,6 +793,34 @@ read_devfreq(PhysDir) ->
                 _ -> M0
             end
     end.
+
+read_ivpu_freq(PhysDir) ->
+    MinMhz = read_mhz_in_range(PhysDir ++ "/freq/hw_min_freq"),
+    MaxMhz =
+        case read_mhz_in_range(PhysDir ++ "/freq/hw_max_freq") of
+            undefined -> read_mhz_in_range(PhysDir ++ "/npu_max_frequency_mhz");
+            V -> V
+        end,
+    CurMhz =
+        case read_mhz_in_range(PhysDir ++ "/freq/current_freq") of
+            undefined -> read_mhz_in_range(PhysDir ++ "/npu_current_frequency_mhz");
+            V2 -> V2
+        end,
+    M0 = maybe_put(#{}, min_freq_khz, mhz_to_khz(MinMhz)),
+    M1 = maybe_put(M0, max_freq_khz, mhz_to_khz(MaxMhz)),
+    maybe_put(M1, cur_freq_khz, mhz_to_khz(CurMhz)).
+
+read_mhz_in_range(Path) ->
+    case read_pos_dec_int(Path) of
+        N when is_integer(N), N >= 1, N =< 20000 -> N;
+        _ -> undefined
+    end.
+
+mhz_to_khz(undefined) -> undefined;
+mhz_to_khz(Mhz) -> Mhz * 1000.
+
+mask_opt_int(N, Mask) when is_integer(N) -> N band Mask;
+mask_opt_int(_, _Mask) -> undefined.
 
 add_dev_major_minor(ClassDir, Details) ->
     case read_trimmed(ClassDir ++ "/dev") of

@@ -2,6 +2,19 @@
 
 All notable changes to `silico_npu` are documented in this file.
 
+## [0.1.1] - 2026-12-16
+
+### Added
+- Linux Phase 1 discovery for Hailo v5 (`/sys/class/hailo1x` -> `/dev/h1x-*`), downstream Rockchip BSP `/sys/bus/platform/drivers/RKNPU` (`/dev/dri/renderD*` or `/dev/rknpu` + `devfreq`), Tenstorrent (`/sys/class/tenstorrent`), Axelera Metis (`/sys/class/metis`), MemryX (`/sys/class/memx_pcie`), and legacy `/sys/class/habanalabs`.
+- Zero-wake Intel `intel_vpu` (`ivpu`) frequency telemetry from `freq/{hw_min_freq,hw_max_freq,current_freq}` with legacy `npu_*_frequency_mhz` fallback.
+- Upstream Linux `drivers/accel` and vendor PCI/USB IDs across Intel `ivpu`, AMD `amdxdna`, Qualcomm `qaic`, Habana Goya / Gaudi 3, Hailo-15L / Mars, Tenstorrent Grayskull / Wormhole / Blackhole, MemryX, and Intel Movidius NCS1.
+- Cloud TPU VFIO `cdev` (`/dev/vfio/devices/<vdev>` + `/dev/iommu`) and `noiommu` (`/dev/vfio/noiommu-<gid>`, `noiommu-vfioN`) device-node support.
+
+### Fixed
+- Replace incorrect Axelera Metis PCI ID (`0x1f9d:0x0100`) with real `0x1f9d:{0x1100,0x11aa,0x0001}` IDs and `"axl"` / `"metis"` driver classification.
+- Skip parentless `/sys/class/accel/accel_controlD*` and `/sys/class/habanalabs/hl_controlD*` control nodes so `habanalabs` does not emit phantom `soc` devices.
+- Handle 1-byte `CFData` (`revision-id`) in the macOS C NIF, mask PCI `revision`/`pci_class` in `pure_erlang`, sort `devfreq` entries deterministically, skip `pmgr` queries on macOS hosts without `H11ANEIn`, support `/dev/fastrpc-cdsp*-secure` fallback when only the secure node is mounted, and remove overly broad `qcom,*` DeviceTree fallback matching.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
