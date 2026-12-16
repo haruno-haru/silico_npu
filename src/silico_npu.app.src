@@ -1,0 +1,10 @@
+{application, silico_npu, [
+    {description, "Read-only NPU accelerator discovery, bus/link geometry, permissions, and capabilities introspection for Erlang, Elixir, and Gleam."},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, [{"GitHub", "https://github.com/haruno-haru/silico_npu"}]}
+]}.

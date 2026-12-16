@@ -1,0 +1,539 @@
+-module(silico_npu_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+live_host_probe_and_parity_test() ->
+    {ok, Snap} = silico_npu:probe(),
+    #{vsn := Vsn, probe := Probe, host := Host, devices := Devs} = Snap,
+    ?assertEqual(1, Vsn),
+    ?assert(lists:member(maps:get(method, Probe), [nif, pure_erlang])),
+    ?assert(is_boolean(maps:get(complete, Probe))),
+    ?assert(is_list(maps:get(warnings, Probe))),
+    ?assert(is_atom(maps:get(os, Host))),
+    ?assert(is_atom(maps:get(arch, Host))),
+    ?assert(is_list(Devs)),
+
+    %% Snapshot-accepting helpers must return consistent results without re-probing.
+    {ok, Devs} = silico_npu:devices(Snap),
+    {ok, Caps} = silico_npu:capabilities(Snap),
+    ?assertEqual(length(Devs), maps:get(<<"npu.count">>, Caps)),
+    ?assert(is_integer(maps:get(<<"npu.ready_count">>, Caps))),
+    ?assert(is_integer(maps:get(<<"npu.accessible_count">>, Caps))),
+    ?assert(is_list(maps:get(<<"npu.families">>, Caps))),
+    ?assert(is_list(maps:get(<<"npu.buses">>, Caps))),
+    ?assert(is_list(maps:get(<<"npu.drivers">>, Caps))),
+    ?assertEqual(maps:get(complete, Probe), maps:get(<<"npu.probe_complete">>, Caps)),
+
+    {ok, Summary} = silico_npu:format_devices(Snap),
+    ?assert(is_binary(Summary)),
+    ?assert(binary:match(Summary, <<"Silico.NPU">>) =/= nomatch),
+
+    %% Verify full snapshot parity between nif and pure_erlang when NIF is loaded.
+    case silico_npu:nif_loaded() of
+        true ->
+            {ok, NifSnap} = silico_npu:probe(#{method => nif}),
+            {ok, PureSnap} = silico_npu:probe(#{method => pure_erlang}),
+            ?assertEqual(maps:get(vsn, NifSnap), maps:get(vsn, PureSnap)),
+            ?assertEqual(maps:get(host, NifSnap), maps:get(host, PureSnap)),
+            ?assertEqual(maps:get(complete, maps:get(probe, NifSnap)), maps:get(complete, maps:get(probe, PureSnap))),
+            ?assertEqual(maps:get(warnings, maps:get(probe, NifSnap)), maps:get(warnings, maps:get(probe, PureSnap))),
+            NifDevs = maps:get(devices, NifSnap),
+            PureDevs = maps:get(devices, PureSnap),
+            ?assertEqual(length(NifDevs), length(PureDevs)),
+            lists:foreach(
+                fun({D1, D2}) ->
+                    %% cur_freq_khz is live DVFS state and may shift between consecutive probes;
+                    %% verify presence matches and every other field is byte-for-byte identical.
+                    ?assertEqual(maps:is_key(cur_freq_khz, D1), maps:is_key(cur_freq_khz, D2)),
+                    ?assertEqual(maps:remove(cur_freq_khz, D1), maps:remove(cur_freq_khz, D2))
+                end,
+                lists:zip(NifDevs, PureDevs)
+            ),
+            {ok, NifCaps} = silico_npu:capabilities(NifSnap),
+            {ok, PureCaps} = silico_npu:capabilities(PureSnap),
+            ?assertEqual(NifCaps, PureCaps);
+        false ->
+            ok
+    end,
+
+    %% Verify OTP 27+ stdlib json:encode/1 compatibility when available.
+    case erlang:function_exported(json, encode, 1) of
+        true ->
+            Encoded = iolist_to_binary(json:encode(Snap)),
+            ?assert(byte_size(Encoded) > 20),
+            ?assertEqual(nomatch, binary:match(Encoded, <<"undefined">>));
+        false ->
+            ok
+    end.
+
+strict_option_validation_test() ->
+    ?assertMatch({error, {unknown_options, [force_refresh]}}, silico_npu:probe(#{force_refresh => true})),
+    ?assertMatch({error, {unknown_options, [alpha, zeta]}}, silico_npu:probe(#{zeta => 1, alpha => 2})),
+    ?assertMatch({error, {invalid_method, beam}}, silico_npu:probe(#{method => beam})),
+    ?assertMatch({error, {invalid_method, bogus}}, silico_npu:probe(#{method => bogus})).
+
+two_phase_deduplication_and_multi_npu_test() ->
+    Raw = #{
+        os => linux,
+        arch => aarch64,
+        kernel_release => <<"6.18.0">>,
+        complete => true,
+        warnings => [],
+        raw_devices => [
+            %% Phase 1: RK3588 accel0 claiming 3 platform core nodes
+            #{
+                id => <<"/sys/devices/platform/rknn">>,
+                name => <<"accel0">>,
+                bus => soc,
+                phase => 1,
+                driver => <<"rocket">>,
+                state => ready,
+                device_path => <<"/dev/accel/accel0">>,
+                accessible => false,
+                cores => 3,
+                iommu_groups => [10, 8, 9, 8],
+                claimed_paths => [
+                    <<"/sys/devices/platform/fdab0000.npu">>,
+                    <<"/sys/devices/platform/fdac0000.npu">>,
+                    <<"/sys/devices/platform/fdad0000.npu">>
+                ],
+                details => #{
+                    <<"linux.subsystem">> => <<"accel">>,
+                    <<"dt.compatible">> => <<"rockchip,rk3588-rknn-core">>,
+                    <<"linux.core_nodes">> => [<<"fdad0000.npu">>, <<"fdab0000.npu">>, <<"fdac0000.npu">>]
+                }
+            },
+            %% Phase 1: Hailo-8/8L M.2 bound to hailo driver
+            #{
+                id => <<"/sys/devices/platform/axi/1000110000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0">>,
+                name => <<"hailo0">>,
+                bus => pci,
+                phase => 1,
+                driver => <<"hailo">>,
+                driver_version => <<"4.23.0">>,
+                state => ready,
+                device_path => <<"/dev/hailo0">>,
+                accessible => true,
+                pci => #{
+                    slot => <<"0001:01:00.0">>,
+                    vendor_id => 16#1e60,
+                    device_id => 16#2864,
+                    subsystem_vendor_id => 16#1e60,
+                    subsystem_device_id => 16#2864,
+                    revision => 1,
+                    pci_class => 16#0b4000,
+                    current_link_speed_raw => <<"5.0 GT/s PCIe">>,
+                    current_link_width => 1,
+                    max_link_speed_raw => <<"8.0 GT/s PCIe">>,
+                    max_link_width => 4
+                },
+                iommu_groups => [],
+                details => #{<<"linux.subsystem">> => <<"hailo_chardev">>}
+            },
+            %% Phase 2: Bare PCI scan of the SAME Hailo physical device (must deduplicate!)
+            #{
+                id => <<"/sys/devices/platform/axi/1000110000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0">>,
+                name => <<"0001:01:00.0">>,
+                bus => pci,
+                phase => 2,
+                driver => <<"hailo">>,
+                state => unknown,
+                pci => #{vendor_id => 16#1e60, device_id => 16#2864},
+                details => #{<<"linux.subsystem">> => <<"pci">>}
+            },
+            %% Phase 2: Driverless/VFIO Coral PCIe card on another slot (must be kept!)
+            #{
+                id => <<"/sys/devices/pci0000:00/0000:00:01.0/0000:02:00.0">>,
+                name => <<"0000:02:00.0">>,
+                bus => pci,
+                phase => 2,
+                driver => <<"vfio-pci">>,
+                state => unknown,
+                pci => #{
+                    slot => <<"0000:02:00.0">>,
+                    vendor_id => 16#1ac1,
+                    device_id => 16#089a,
+                    current_link_speed_raw => <<"5.0 GT/s PCIe">>,
+                    current_link_width => 1
+                },
+                iommu_groups => [4],
+                details => #{<<"linux.subsystem">> => <<"pci">>}
+            },
+            %% Phase 1 merge test: secondary -secure node vs primary fastrpc-cdsp node
+            #{
+                id => <<"/sys/devices/platform/soc@0/a300000.remoteproc">>,
+                name => <<"cdsp">>,
+                bus => soc,
+                phase => 1,
+                driver => <<"qcom_q6v5_pas">>,
+                state => ready,
+                device_path => <<"/dev/fastrpc-cdsp-secure">>,
+                accessible => false,
+                details => #{<<"linux.subsystem">> => <<"remoteproc">>, <<"remoteproc.name">> => <<"cdsp">>}
+            },
+            #{
+                id => <<"/sys/devices/platform/soc@0/a300000.remoteproc">>,
+                name => <<"cdsp">>,
+                bus => soc,
+                phase => 1,
+                driver => <<"qcom_q6v5_pas">>,
+                state => ready,
+                device_path => <<"/dev/fastrpc-cdsp">>,
+                accessible => true,
+                details => #{<<"linux.subsystem">> => <<"remoteproc">>, <<"remoteproc.name">> => <<"cdsp">>}
+            }
+        ]
+    },
+    Snap = silico_npu:normalize_raw(Raw, nif),
+    Devs = maps:get(devices, Snap),
+    ?assertEqual(4, length(Devs)),
+
+    %% Sorted deterministically by canonical physical id
+    [Coral, Hailo, Rk, Qcom] = Devs,
+
+    %% Coral VFIO PCIe
+    ?assertEqual(<<"Google">>, maps:get(vendor, Coral)),
+    ?assertEqual(<<"edge-tpu">>, maps:get(family, Coral)),
+    ?assertEqual(<<"vfio-pci">>, maps:get(driver, Coral)),
+    ?assertNot(maps:is_key(model, Coral)),
+    ?assertNot(maps:is_key(accessible, Coral)),
+
+    %% Hailo deduped, never guesses 8 vs 8L model, integer MT/s speeds
+    ?assertEqual(<<"hailo0">>, maps:get(name, Hailo)),
+    ?assertEqual(<<"Hailo">>, maps:get(vendor, Hailo)),
+    ?assertEqual(<<"hailo-8">>, maps:get(family, Hailo)),
+    ?assertNot(maps:is_key(model, Hailo)),
+    ?assertEqual(<<"4.23.0">>, maps:get(driver_version, Hailo)),
+    ?assertEqual(true, maps:get(accessible, Hailo)),
+    HailoPci = maps:get(pci, Hailo),
+    ?assertEqual(5000, maps:get(current_link_speed_mts, HailoPci)),
+    ?assertEqual(1, maps:get(current_link_width, HailoPci)),
+    ?assertEqual(8000, maps:get(max_link_speed_mts, HailoPci)),
+    ?assertEqual(4, maps:get(max_link_width, HailoPci)),
+
+    %% RK3588 sorted unique IOMMU groups
+    ?assertEqual(<<"Rockchip">>, maps:get(vendor, Rk)),
+    ?assertEqual(<<"rknpu">>, maps:get(family, Rk)),
+    ?assertEqual(3, maps:get(cores, Rk)),
+    ?assertEqual([8, 9, 10], maps:get(iommu_groups, Rk)),
+    ?assertEqual(false, maps:get(accessible, Rk)),
+
+    %% Qualcomm cdsp prefers primary /dev/fastrpc-cdsp over -secure
+    ?assertEqual(<<"Qualcomm">>, maps:get(vendor, Qcom)),
+    ?assertEqual(<<"hexagon">>, maps:get(family, Qcom)),
+    ?assertEqual(<<"/dev/fastrpc-cdsp">>, maps:get(device_path, Qcom)),
+    ?assertEqual(true, maps:get(accessible, Qcom)),
+
+    %% Capabilities merge cleanly with silico_cpu
+    {ok, Caps} = silico_npu:capabilities(Snap),
+    ?assertEqual(4, maps:get(<<"npu.count">>, Caps)),
+    ?assertEqual(3, maps:get(<<"npu.ready_count">>, Caps)),
+    ?assertEqual(2, maps:get(<<"npu.accessible_count">>, Caps)),
+    ?assertEqual([<<"edge-tpu">>, <<"hailo-8">>, <<"hexagon">>, <<"rknpu">>], maps:get(<<"npu.families">>, Caps)),
+    ?assertEqual([<<"pci">>, <<"soc">>], maps:get(<<"npu.buses">>, Caps)),
+    ?assertEqual([<<"hailo">>, <<"qcom_q6v5_pas">>, <<"rocket">>, <<"vfio-pci">>], maps:get(<<"npu.drivers">>, Caps)),
+    ?assertEqual(true, maps:get(<<"npu.probe_complete">>, Caps)),
+    %% Ensure zero host-key overlap with silico_cpu
+    ?assert(lists:all(fun(<<"npu.", _/binary>>) -> true; (_) -> false end, maps:keys(Caps))).
+
+unit_parsers_and_invariants_test() ->
+    %% PCI link speed parser
+    ?assertEqual(2500, silico_npu_normalize:parse_pci_link_speed_mts(<<"2.5 GT/s PCIe">>)),
+    ?assertEqual(5000, silico_npu_normalize:parse_pci_link_speed_mts(<<"5.0 GT/s PCIe">>)),
+    ?assertEqual(8000, silico_npu_normalize:parse_pci_link_speed_mts(<<"8.0 GT/s PCIe">>)),
+    ?assertEqual(16000, silico_npu_normalize:parse_pci_link_speed_mts(<<"16.0 GT/s PCIe">>)),
+    ?assertEqual(32000, silico_npu_normalize:parse_pci_link_speed_mts(<<"32.0 GT/s PCIe">>)),
+    ?assertEqual(undefined, silico_npu_normalize:parse_pci_link_speed_mts(<<"Unknown">>)),
+
+    %% USB speed and version parsers
+    ?assertEqual(1500000, silico_npu_normalize:parse_usb_speed_bps(<<"1.5">>)),
+    ?assertEqual(12000000, silico_npu_normalize:parse_usb_speed_bps(<<"12">>)),
+    ?assertEqual(480000000, silico_npu_normalize:parse_usb_speed_bps(<<"480">>)),
+    ?assertEqual(5000000000, silico_npu_normalize:parse_usb_speed_bps(<<"5000">>)),
+    ?assertEqual(480000000, silico_npu_normalize:parse_usb_speed_bps(480000000)),
+    ?assertEqual(16#0210, silico_npu_normalize:parse_usb_version_bcd(<<" 2.10">>)),
+    ?assertEqual(16#0320, silico_npu_normalize:parse_usb_version_bcd(<<"3.20">>)),
+
+    %% Strict Qualcomm CDSP remoteproc filter excludes audio/sensor/modem DSPs
+    ?assertEqual(true, silico_npu_linux_pure:is_qcom_cdsp_name("cdsp")),
+    ?assertEqual(true, silico_npu_linux_pure:is_qcom_cdsp_name("cdsp0")),
+    ?assertEqual(true, silico_npu_linux_pure:is_qcom_cdsp_name("cdsp1")),
+    ?assertEqual(false, silico_npu_linux_pure:is_qcom_cdsp_name("adsp")),
+    ?assertEqual(false, silico_npu_linux_pure:is_qcom_cdsp_name("sdsp")),
+    ?assertEqual(false, silico_npu_linux_pure:is_qcom_cdsp_name("slpi")),
+    ?assertEqual(false, silico_npu_linux_pure:is_qcom_cdsp_name("mpss")),
+    ?assertEqual(false, silico_npu_linux_pure:is_qcom_cdsp_name("cix-dsp-rproc")),
+    ?assertEqual(false, silico_npu_linux_pure:is_qcom_cdsp_name("cdsp-audio")),
+
+    %% Invariant: accessible MUST be omitted when device_path is absent, and details rejects non-closed values
+    RawInv = #{
+        os => macos,
+        arch => aarch64,
+        raw_devices => [
+            #{
+                id => <<"IOService:/ane0">>,
+                name => <<"ane0">>,
+                bus => soc,
+                accessible => true,
+                state => ready,
+                details => #{
+                    <<"iokit.class">> => <<"H11ANEIn">>,
+                    <<"bad.nested">> => #{a => 1},
+                    <<"bad.empty">> => <<>>,
+                    <<"good.int">> => 42,
+                    <<"good.bool">> => false,
+                    <<"good.list">> => [<<"b">>, <<"a">>]
+                }
+            }
+        ]
+    },
+    [DevInv] = maps:get(devices, silico_npu:normalize_raw(RawInv, nif)),
+    ?assertNot(maps:is_key(device_path, DevInv)),
+    ?assertNot(maps:is_key(accessible, DevInv)),
+    Details = maps:get(details, DevInv),
+    ?assertEqual(<<"H11ANEIn">>, maps:get(<<"iokit.class">>, Details)),
+    ?assertEqual(42, maps:get(<<"good.int">>, Details)),
+    ?assertEqual(false, maps:get(<<"good.bool">>, Details)),
+    ?assertEqual([<<"a">>, <<"b">>], maps:get(<<"good.list">>, Details)),
+    ?assertNot(maps:is_key(<<"bad.nested">>, Details)),
+    ?assertNot(maps:is_key(<<"bad.empty">>, Details)),
+
+    %% Empty or missing raw name must default to <<"unknown">>, never dropped.
+    RawEmptyName = #{
+        os => linux,
+        arch => x86_64,
+        raw_devices => [#{name => <<>>, bus => pci, state => unknown}]
+    },
+    [DevEmptyName] = maps:get(devices, silico_npu:normalize_raw(RawEmptyName, pure_erlang)),
+    ?assertEqual(<<"unknown">>, maps:get(name, DevEmptyName)),
+
+    %% Linux sysfs realpath guard must reject targets outside /sys/.
+    ?assertEqual(error, silico_npu_linux_pure:resolve_sysfs_realpath(tmp_base_dir())).
+
+nested_symlink_realpath_test() ->
+    %% Mirrors Linux /sys/class/hailo_chardev/hailo0/device where BOTH hailo0 and device are symlinks.
+    TmpRoot = filename:join(tmp_base_dir(), "silico_npu_symlink_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    PhysDev = filename:join([TmpRoot, "devices", "pci", "0001:01:00.0"]),
+    ClassNode = filename:join([PhysDev, "hailo_chardev", "hailo0"]),
+    ClassDir = filename:join([TmpRoot, "class", "hailo_chardev"]),
+    ok = filelib:ensure_dir(filename:join(ClassNode, "x")),
+    ok = filelib:ensure_dir(filename:join(ClassDir, "x")),
+    try
+        ok = file:make_symlink("../../devices/pci/0001:01:00.0/hailo_chardev/hailo0",
+                               filename:join(ClassDir, "hailo0")),
+        ok = file:make_symlink("../../../0001:01:00.0",
+                               filename:join(ClassNode, "device")),
+        {ok, Expected} = silico_npu_linux_pure:resolve_realpath(PhysDev),
+        ?assertEqual({ok, Expected},
+                     silico_npu_linux_pure:resolve_realpath(filename:join([ClassDir, "hailo0", "device"])))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
+darwin_pure_ioreg_parsers_test() ->
+    %% 1. pmgr ANE frequency parser (Hz table + rejects descending period table)
+    PdEntry = <<8:8, 0:8, 0:8, 8:8, 0:32, 0:32, "ANE", 0:104>>,
+    Vs8Entry = <<396000000:32/unsigned-little, 16#ffffffff:32/unsigned-little,
+                 2172000000:32/unsigned-little, 16#ffffffff:32/unsigned-little>>,
+    PmgrBin = iolist_to_binary([
+        "  | \"perf-domains\" = <", to_hex(PdEntry), ">\n",
+        "  | \"voltage-states8\" = <", to_hex(Vs8Entry), ">\n"
+    ]),
+    ?assertEqual({396000, 2172000, <<"voltage-states8">>},
+                 silico_npu_darwin_pure:parse_ioreg_pmgr_ane_freq(PmgrBin)),
+
+    %% 2. H11ANEIn ioreg -t ancestor chain + parent name & dt.compatible
+    AneTreeBin = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100, retain 33>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200, registered, matched, active>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210, registered, matched, active>\n"
+        "      +-o arm-io@10F00000  <class IOPlatformDevice, id 0x100000220, registered, matched, active>\n"
+        "        +-o ApplePlatformIO  <class ApplePlatformIO, id 0x100000230, registered, matched, active>\n"
+        "          +-o ane0@6A000000  <class AppleARMIODevice, id 0x100000300, registered, matched, active>\n"
+        "            +-o H11ANE  <class H11ANEIn, id 0x100000301, registered, matched, active>\n"
+        "                {\n"
+        "                  \"CFBundleIdentifier\" = \"com.apple.driver.AppleH16ANEInterface\"\n"
+        "                  \"IONameMatched\" = \"ane,t8132exclave\"\n"
+        "                  \"FirmwareLoaded\" = Yes\n"
+        "                  \"DeviceProperties\" = {\"ANEDevicePropertyNumANECores\"=16,\"ANEDevicePropertyTypeANEArchitectureTypeStr\"=\"h17\",\"ANEDevicePropertyANEVersion\"=224}\n"
+        "                }\n"
+    >>,
+    AneParentBin = <<
+        "+-o ane0@6A000000  <class AppleARMIODevice, id 0x100000300, registered, matched, active>\n"
+        "    {\n"
+        "      \"name\" = <\"ane0\">\n"
+        "      \"compatible\" = <\"ane,t8132exclave\",\"ane,fallback\">\n"
+        "    }\n"
+    >>,
+    ParentMap = silico_npu_darwin_pure:parse_ioreg_ane_parents(AneParentBin),
+    [AneDev] = silico_npu_darwin_pure:parse_ioreg_ane(AneTreeBin, {396000, 2172000, <<"voltage-states8">>}, ParentMap),
+    ?assertEqual(<<"IOService:/AppleARMPE/arm-io@10F00000/ApplePlatformIO/ane0@6A000000/H11ANE">>, maps:get(id, AneDev)),
+    ?assertEqual(<<"ane0">>, maps:get(name, AneDev)),
+    ?assertEqual(<<"ane,t8132exclave">>, maps:get(<<"dt.compatible">>, maps:get(details, AneDev))),
+    ?assertEqual(16, maps:get(cores, AneDev)),
+    ?assertEqual(<<"h17">>, maps:get(architecture, AneDev)),
+    ?assertEqual(ready, maps:get(state, AneDev)),
+    ?assertEqual(396000, maps:get(min_freq_khz, AneDev)),
+    ?assertEqual(2172000, maps:get(max_freq_khz, AneDev)),
+
+    %% 3. Coral USB bootloader (1a6e:089a) under nested IOUSBHostDevice hub ancestor
+    UsbBin = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o USB2.0 Hub@10300000  <class IOUSBHostDevice, id 0x100000400>\n"
+        "        +-o usb2-hub-port4@10340000  <class AppleUSB20HubPort, id 0x100000401>\n"
+        "          +-o IOUSBHostDevice@10340000  <class IOUSBHostDevice, id 0x100000402>\n"
+        "              {\n"
+        "                \"idVendor\" = 6766\n"
+        "                \"idProduct\" = 2202\n"
+        "                \"bcdDevice\" = 256\n"
+        "                \"bcdUSB\" = 528\n"
+        "                \"USB Address\" = 6\n"
+        "                \"locationID\" = 271843328\n"
+        "                \"UsbLinkSpeed\" = 480000000\n"
+        "              }\n"
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o AppleUSBHub@10100000  <class IOUSBHostDevice, id 0x100000403>\n"
+        "          {\n"
+        "            \"idVendor\" = 1452\n"
+        "            \"idProduct\" = 32782\n"
+        "          }\n"
+    >>,
+    [CoralRaw] = silico_npu_darwin_pure:parse_ioreg_usb(UsbBin),
+    SnapUsb = silico_npu:normalize_raw(#{os => macos, arch => aarch64, raw_devices => [CoralRaw]}, pure_erlang),
+    [CoralNorm] = maps:get(devices, SnapUsb),
+    ?assertEqual(<<"IOService:/AppleARMPE/USB2.0 Hub@10300000/usb2-hub-port4@10340000/IOUSBHostDevice@10340000">>,
+                 maps:get(id, CoralNorm)),
+    ?assertEqual(<<"IOUSBHostDevice@10340000">>, maps:get(name, CoralNorm)),
+    ?assertEqual(<<"Google">>, maps:get(vendor, CoralNorm)),
+    ?assertEqual(<<"edge-tpu">>, maps:get(family, CoralNorm)),
+    ?assertEqual(<<"usb-accelerator">>, maps:get(model, CoralNorm)),
+    ?assertEqual(needs_firmware, maps:get(state, CoralNorm)),
+    ?assertEqual(480000000, maps:get(speed_bps, maps:get(usb, CoralNorm))),
+
+    %% 3b. Sign-extended 64-bit ioreg locationID (bit 31 set in SInt32 -> 0xffffffff80200000)
+    %%     must mask to 32-bit 0x80200000 to match C NIF cf_to_u64.
+    UsbHighLocBin = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o IOUSBHostDevice@80200000  <class IOUSBHostDevice, id 0x100000404>\n"
+        "          {\n"
+        "            \"idVendor\" = 6353\n"
+        "            \"idProduct\" = 37634\n"
+        "            \"locationID\" = 18446744071564165120\n"
+        "            \"UsbLinkSpeed\" = 5000000000\n"
+        "          }\n"
+    >>,
+    [CoralHighLoc] = silico_npu_darwin_pure:parse_ioreg_usb(UsbHighLocBin),
+    ?assertEqual(16#80200000, maps:get(location_id, maps:get(usb, CoralHighLoc))),
+
+    %% 4. PCI ioreg -t parser: ASCII-encoded CFData (<"d("> = 0x2864 Hailo-8, <">d"> = 0x643e Intel NPU, <"M"> = 0x004d),
+    %%    bare name stripping (@0 removed), ancestor IOPCIDevice skipping, and PCI bridge exclusion.
+    ?assertEqual(16#004d, silico_npu_darwin_pure:extract_le_data_prop(<<"\"x\" = <\"M\">\n">>, <<"x">>, 2)),
+    ?assertEqual(16#2864, silico_npu_darwin_pure:extract_le_data_prop(<<"\"device-id\" = <\"d(\">\n">>, <<"device-id">>, 2)),
+    ?assertEqual(16#643e, silico_npu_darwin_pure:extract_le_data_prop(<<"\"device-id\" = <\">d\">\n">>, <<"device-id">>, 2)),
+    PciBin = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o pci-bridge0@0  <class IOPCIDevice, id 0x100000500>\n"
+        "        +-o IOPP  <class ApplePCIEHostBridge, id 0x100000501>\n"
+        "          +-o pci1e60,2864@0  <class IOPCIDevice, id 0x100000502>\n"
+        "              {\n"
+        "                \"vendor-id\" = <601e0000>\n"
+        "                \"device-id\" = <\"d(\">\n"
+        "                \"subsystem-vendor-id\" = <601e0000>\n"
+        "                \"subsystem-id\" = <\"d(\">\n"
+        "                \"revision-id\" = <01000000>\n"
+        "                \"class-code\" = <00400b00>\n"
+        "              }\n"
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o intel-npu@b  <class IOPCIDevice, id 0x100000503>\n"
+        "          {\n"
+        "            \"vendor-id\" = <86800000>\n"
+        "            \"device-id\" = <\">d\">\n"
+        "            \"class-code\" = <00800b00>\n"
+        "          }\n"
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o fake-bridge@1  <class IOPCIDevice, id 0x100000504>\n"
+        "          {\n"
+        "            \"vendor-id\" = <601e0000>\n"
+        "            \"device-id\" = <\"d(\">\n"
+        "            \"class-code\" = <00040600>\n"
+        "          }\n"
+    >>,
+    PciDevs = silico_npu_darwin_pure:parse_ioreg_pci(PciBin),
+    ?assertEqual(2, length(PciDevs)),
+    SnapPci = silico_npu:normalize_raw(#{os => macos, arch => aarch64, raw_devices => PciDevs}, pure_erlang),
+    [IntelPci, HailoPci] = maps:get(devices, SnapPci),
+    ?assertEqual(<<"IOService:/AppleARMPE/intel-npu@b">>, maps:get(id, IntelPci)),
+    ?assertEqual(<<"intel-npu">>, maps:get(name, IntelPci)),
+    ?assertEqual(<<"Intel">>, maps:get(vendor, IntelPci)),
+    ?assertEqual(<<"intel-npu">>, maps:get(family, IntelPci)),
+    ?assertEqual(16#643e, maps:get(device_id, maps:get(pci, IntelPci))),
+    ?assertEqual(<<"IOService:/AppleARMPE/pci-bridge0@0/IOPP/pci1e60,2864@0">>, maps:get(id, HailoPci)),
+    ?assertEqual(<<"pci1e60,2864">>, maps:get(name, HailoPci)),
+    ?assertEqual(<<"Hailo">>, maps:get(vendor, HailoPci)),
+    ?assertEqual(<<"hailo-8">>, maps:get(family, HailoPci)),
+    ?assertEqual(16#2864, maps:get(device_id, maps:get(pci, HailoPci))).
+
+nif_disable_precedence_test() ->
+    ?assertEqual(false, silico_npu_nif:resolve_nif_disabled(#{}, true)),
+    ?assertEqual(true, silico_npu_nif:resolve_nif_disabled(#{}, false)),
+    ?assertEqual(true, silico_npu_nif:resolve_nif_disabled(#{mix_target => "wasm32"}, true)),
+    ?assertEqual(false, silico_npu_nif:resolve_nif_disabled(#{no_nif => "0", mix_target => "wasm"}, false)),
+    ?assertEqual(true, silico_npu_nif:resolve_nif_disabled(#{no_nif => "1"}, true)),
+    ?assertEqual(false, silico_npu_nif:resolve_nif_disabled(#{no_nif => "0", pure_erlang => "1"}, false)),
+    ?assertEqual(true, silico_npu_nif:resolve_nif_disabled(#{pure_erlang => "yes"}, true)).
+
+fetch_nif_helper_test() ->
+    ScriptPath = filename:join(["scripts", "fetch_nif.erl"]),
+    case filelib:is_regular(ScriptPath) of
+        false ->
+            ok;
+        true ->
+            {ok, SrcBin} = file:read_file(ScriptPath),
+            [_Shebang | RestLines] = binary:split(SrcBin, <<"\n">>, [global]),
+            CleanSrc = iolist_to_binary(lists:join(<<"\n">>, [Line || Line <- RestLines, not is_escript_pragma(Line)])),
+            TmpDir = filename:join(tmp_base_dir(), "silico_npu_fetch_test_" ++ integer_to_list(erlang:unique_integer([positive]))),
+            ok = filelib:ensure_dir(filename:join(TmpDir, "x")),
+            TmpSrc = filename:join(TmpDir, "fetch_nif.erl"),
+            ok = file:write_file(TmpSrc, CleanSrc),
+            try
+                {ok, fetch_nif, BeamBin} = compile:file(TmpSrc, [binary, return_errors]),
+                {module, fetch_nif} = code:load_binary(fetch_nif, TmpSrc, BeamBin),
+                ?assertEqual({ok, "aarch64-apple-darwin"}, fetch_nif:detect_target({{unix, darwin}, none}, "aarch64-apple-darwin25.0")),
+                ?assertEqual({ok, "x86_64-linux-gnu"}, fetch_nif:detect_target({{unix, linux}, gnu}, "x86_64-pc-linux-gnu")),
+                ?assertEqual({ok, "aarch64-linux-musl"}, fetch_nif:detect_target({{unix, linux}, musl}, "aarch64-alpine-linux-musl")),
+                ?assertEqual(true, fetch_nif:nif_abi_compatible("2.16")),
+                ?assertEqual(true, fetch_nif:nif_abi_compatible("2.17")),
+                ?assertEqual(false, fetch_nif:nif_abi_compatible("2.15")),
+                ?assertEqual(true, fetch_nif:host_bypassed("github.com", "localhost,.github.com")),
+                ?assertEqual(false, fetch_nif:host_bypassed("notgithub.com", "github.com"))
+            after
+                _ = code:purge(fetch_nif),
+                _ = code:delete(fetch_nif),
+                _ = file:del_dir_r(TmpDir)
+            end
+    end.
+
+is_escript_pragma(<<"%%!", _/binary>>) -> true;
+is_escript_pragma(_) -> false.
+
+to_hex(Bin) ->
+    [io_lib:format("~2.16.0b", [B]) || <<B:8>> <= Bin].
+
+tmp_base_dir() ->
+    case os:getenv("TMPDIR") of
+        false -> "/tmp";
+        "" -> "/tmp";
+        D -> D
+    end.

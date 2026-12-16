@@ -1,0 +1,1716 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include <erl_nif.h>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+
+/* ---------------- Term Helpers ---------------- */
+
+static ERL_NIF_TERM make_bin_len(ErlNifEnv *env, const char *s, size_t len) {
+    ERL_NIF_TERM term;
+    unsigned char *dst = enif_make_new_binary(env, len, &term);
+    if (dst && len > 0) {
+        memcpy(dst, s, len);
+    }
+    return term;
+}
+
+static ERL_NIF_TERM make_bin(ErlNifEnv *env, const char *s) {
+    return make_bin_len(env, s, strlen(s));
+}
+
+static void map_put(ErlNifEnv *env, ERL_NIF_TERM *map, const char *key, ERL_NIF_TERM val) {
+    ERL_NIF_TERM k = enif_make_atom(env, key);
+    ERL_NIF_TERM next;
+    if (enif_make_map_put(env, *map, k, val, &next)) {
+        *map = next;
+    }
+}
+
+static void map_put_bin_key(ErlNifEnv *env, ERL_NIF_TERM *map, const char *key, ERL_NIF_TERM val) {
+    ERL_NIF_TERM k = make_bin(env, key);
+    ERL_NIF_TERM next;
+    if (enif_make_map_put(env, *map, k, val, &next)) {
+        *map = next;
+    }
+}
+
+static ERL_NIF_TERM make_host_arch(ErlNifEnv *env) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return enif_make_atom(env, "aarch64");
+#elif defined(__x86_64__) || defined(_M_X64)
+    return enif_make_atom(env, "x86_64");
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return enif_make_atom(env, "riscv64");
+#elif defined(__riscv) && (__riscv_xlen == 32)
+    return enif_make_atom(env, "riscv32");
+#elif defined(__arm__)
+    return enif_make_atom(env, "arm");
+#elif defined(__i386__)
+    return enif_make_atom(env, "x86");
+#else
+    return enif_make_atom(env, "unknown");
+#endif
+}
+
+static ERL_NIF_TERM make_host_os(ErlNifEnv *env) {
+#if defined(__APPLE__)
+    return enif_make_atom(env, "macos");
+#elif defined(__linux__)
+    return enif_make_atom(env, "linux");
+#elif defined(__FreeBSD__)
+    return enif_make_atom(env, "freebsd");
+#else
+    return enif_make_atom(env, "unknown");
+#endif
+}
+
+static void add_kernel_release(ErlNifEnv *env, ERL_NIF_TERM *root) {
+    struct utsname uts;
+    if (uname(&uts) == 0 && uts.release[0] != '\0') {
+        map_put(env, root, "kernel_release", make_bin(env, uts.release));
+    }
+}
+
+/* ---------------- Strict Known NPU Hardware Allowlists ---------------- */
+
+static int is_known_npu_usb(uint16_t vid, uint16_t pid) {
+    /* Google Coral USB Accelerator (Global Unichip bootloader + Google runtime) */
+    if (vid == 0x1a6eu && pid == 0x089au) return 1;
+    if (vid == 0x18d1u && pid == 0x9302u) return 1;
+    /* Intel Movidius Myriad X / Neural Compute Stick 2 (bootloader + runtime) */
+    if (vid == 0x03e7u && (pid == 0x2485u || pid == 0xf63bu)) return 1;
+    /* Rockchip RK1808 AI Compute Stick */
+    if (vid == 0x2207u && pid == 0x1808u) return 1;
+    return 0;
+}
+
+static int is_known_npu_pci(uint16_t vid, uint16_t did) {
+    /* Hailo-8 / Hailo-8L / Hailo-10H */
+    if (vid == 0x1e60u && (did == 0x2864u || did == 0x45c4u)) return 1;
+    /* Google Coral PCIe / M.2 Edge TPU */
+    if (vid == 0x1ac1u && did == 0x089au) return 1;
+    /* Intel Core Ultra integrated NPU (Meteor/Arrow/Lunar/Panther Lake) */
+    if (vid == 0x8086u && (did == 0x7d1du || did == 0x643eu || did == 0xad1du || did == 0xb03eu)) return 1;
+    /* AMD Ryzen AI XDNA / XDNA 2 NPU */
+    if (vid == 0x1022u && (did == 0x1502u || did == 0x17f0u)) return 1;
+    /* Qualcomm Cloud AI 100 / AI 80 */
+    if (vid == 0x17cbu && (did == 0xa100u || did == 0xa080u)) return 1;
+    /* MemryX MX3 M.2 */
+    if (vid == 0x1fe9u && did == 0x0100u) return 1;
+    /* Axelera Metis */
+    if (vid == 0x1f9du && did == 0x0100u) return 1;
+    /* Habana Gaudi / Gaudi 2 / Gaudi 3 */
+    if (vid == 0x1da3u && (did == 0x1000u || did == 0x1020u || did == 0x1060u)) return 1;
+    /* Rockchip RK1808 PCIe NPU accelerator card (never 1d87:3588 which is the RK3588 PCIe root port) */
+    if (vid == 0x1d87u && did == 0x1808u) return 1;
+    return 0;
+}
+
+/* ---------------- macOS Probe (IOKit Registry) ---------------- */
+
+#if defined(__APPLE__)
+
+static int cf_to_u64(CFTypeRef ref, uint64_t *out) {
+    if (!ref) return 0;
+    CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFNumberGetTypeID()) {
+        int64_t val = 0;
+        if (!CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &val)) {
+            return 0;
+        }
+        if (val >= 0) {
+            *out = (uint64_t)val;
+            return 1;
+        }
+        CFNumberType ntype = CFNumberGetType((CFNumberRef)ref);
+        if (ntype == kCFNumberSInt32Type || ntype == kCFNumberIntType) {
+            *out = (uint64_t)(uint32_t)(int32_t)val;
+            return 1;
+        }
+        if (ntype == kCFNumberSInt16Type || ntype == kCFNumberShortType) {
+            *out = (uint64_t)(uint16_t)(int16_t)val;
+            return 1;
+        }
+        if (ntype == kCFNumberSInt8Type || ntype == kCFNumberCharType) {
+            *out = (uint64_t)(uint8_t)(int8_t)val;
+            return 1;
+        }
+        return 0;
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+        if (!p) return 0;
+        if (len == 2) {
+            *out = (uint64_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            return 1;
+        }
+        if (len == 4) {
+            uint32_t v = (uint32_t)p[0]
+                | ((uint32_t)p[1] << 8)
+                | ((uint32_t)p[2] << 16)
+                | ((uint32_t)p[3] << 24);
+            *out = (uint64_t)v;
+            return 1;
+        }
+        if (len == 8) {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
+            *out = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cf_to_bool(CFTypeRef ref, int *out) {
+    if (!ref) return 0;
+    if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+        *out = CFBooleanGetValue((CFBooleanRef)ref) ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
+    if (!ref || cap == 0) return 0;
+    CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFStringGetTypeID()) {
+        if (CFStringGetCString((CFStringRef)ref, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+            return strlen(buf) > 0;
+        }
+        return 0;
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+        if (!p || len <= 0) return 0;
+        size_t n = (size_t)len;
+        if (n >= cap) n = cap - 1;
+        memcpy(buf, p, n);
+        buf[n] = '\0';
+        while (n > 0 && buf[n - 1] == '\0') n--;
+        return n > 0;
+    }
+    return 0;
+}
+
+static int parse_pmgr_voltage_table_data(CFTypeRef ref, uint64_t *out_min_khz, uint64_t *out_max_khz) {
+    if (!ref || CFGetTypeID(ref) != CFDataGetTypeID()) return 0;
+    CFIndex len = CFDataGetLength((CFDataRef)ref);
+    if (len < 8 || len > 4096 || (len % 8) != 0) return 0;
+    const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+    if (!p) return 0;
+
+    size_t entries = (size_t)len / 8;
+    int seen_any = 0;
+    int unit_hz = -1;
+    uint32_t prev_raw = 0;
+    uint64_t min_khz = 0;
+    uint64_t max_khz = 0;
+
+    for (size_t i = 0; i < entries; i++) {
+        const UInt8 *rec = p + i * 8;
+        uint32_t raw_val = (uint32_t)rec[0]
+            | ((uint32_t)rec[1] << 8)
+            | ((uint32_t)rec[2] << 16)
+            | ((uint32_t)rec[3] << 24);
+        if (raw_val <= 1u) continue;
+        int entry_unit = -1;
+        if (raw_val >= 50000000u) {
+            entry_unit = 1; /* Hz */
+        } else if (raw_val >= 50000u && raw_val <= 20000000u) {
+            entry_unit = 0; /* kHz */
+        } else {
+            return 0;
+        }
+        if (unit_hz < 0) unit_hz = entry_unit;
+        else if (unit_hz != entry_unit) return 0;
+        if (seen_any && raw_val < prev_raw) return 0;
+        prev_raw = raw_val;
+        uint64_t khz = unit_hz ? ((uint64_t)raw_val / 1000ULL) : (uint64_t)raw_val;
+        if (!seen_any) {
+            min_khz = khz;
+            seen_any = 1;
+        }
+        max_khz = khz;
+    }
+
+    if (!seen_any || min_khz == 0 || max_khz < min_khz) return 0;
+    *out_min_khz = min_khz;
+    *out_max_khz = max_khz;
+    return 1;
+}
+
+static int probe_macos_pmgr_ane_freq(
+    uint64_t *out_min_khz,
+    uint64_t *out_max_khz,
+    char *out_source,
+    size_t source_cap
+) {
+    CFMutableDictionaryRef matching = IOServiceNameMatching("pmgr");
+    if (!matching) return 0;
+    io_object_t pmgr = IOServiceGetMatchingService(MACH_PORT_NULL, matching);
+    if (!pmgr) return 0;
+
+    int found = 0;
+    CFTypeRef pd_ref = IORegistryEntryCreateCFProperty(pmgr, CFSTR("perf-domains"), kCFAllocatorDefault, 0);
+    if (pd_ref && CFGetTypeID(pd_ref) == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)pd_ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)pd_ref);
+        if (p && len >= 28 && len <= 4096 && (len % 28) == 0) {
+            size_t cnt = (size_t)len / 28;
+            for (size_t i = 0; i < cnt; i++) {
+                const UInt8 *rec = p + i * 28;
+                unsigned int vs_idx = (unsigned int)rec[0];
+                char dname[17];
+                memcpy(dname, rec + 12, 16);
+                dname[16] = '\0';
+                if (strncmp(dname, "ANE", 3) != 0) continue;
+
+                const char *suffixes[2] = {"", "-sram"};
+                for (int s = 0; s < 2 && !found; s++) {
+                    char key_buf[48];
+                    snprintf(key_buf, sizeof(key_buf), "voltage-states%u%s", vs_idx, suffixes[s]);
+                    CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, key_buf, kCFStringEncodingASCII);
+                    if (!key) continue;
+                    CFTypeRef vref = IORegistryEntryCreateCFProperty(pmgr, key, kCFAllocatorDefault, 0);
+                    CFRelease(key);
+                    if (!vref) continue;
+                    if (parse_pmgr_voltage_table_data(vref, out_min_khz, out_max_khz)) {
+                        snprintf(out_source, source_cap, "%s", key_buf);
+                        found = 1;
+                    }
+                    CFRelease(vref);
+                }
+                if (found) break;
+            }
+        }
+    }
+    if (pd_ref) CFRelease(pd_ref);
+    IOObjectRelease(pmgr);
+    return found;
+}
+
+static int copy_iokit_service_path(
+    io_registry_entry_t entry,
+    ErlNifEnv *env,
+    ERL_NIF_TERM *out_term,
+    char *last_seg_out,
+    size_t last_seg_cap
+) {
+    CFStringRef path_ref = IORegistryEntryCopyPath(entry, kIOServicePlane);
+    if (!path_ref) return 0;
+
+    CFIndex max_size = CFStringGetMaximumSizeForEncoding(
+        CFStringGetLength(path_ref), kCFStringEncodingUTF8
+    ) + 1;
+    if (max_size <= 1) {
+        CFRelease(path_ref);
+        return 0;
+    }
+    char *buf = (char *)enif_alloc((size_t)max_size);
+    if (!buf) {
+        CFRelease(path_ref);
+        return 0;
+    }
+    int ok = 0;
+    if (CFStringGetCString(path_ref, buf, max_size, kCFStringEncodingUTF8) && buf[0] != '\0') {
+        *out_term = make_bin(env, buf);
+        if (last_seg_out && last_seg_cap > 0) {
+            const char *slash = strrchr(buf, '/');
+            if (slash && slash[1] != '\0') {
+                snprintf(last_seg_out, last_seg_cap, "%s", slash + 1);
+            } else {
+                last_seg_out[0] = '\0';
+            }
+        }
+        ok = 1;
+    }
+    enif_free(buf);
+    CFRelease(path_ref);
+    return ok;
+}
+
+static void probe_macos_ane(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    CFMutableDictionaryRef matching = IOServiceMatching("H11ANEIn");
+    if (!matching) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_ane_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_ane_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    uint64_t ane_min_khz = 0, ane_max_khz = 0;
+    char freq_src[48] = "";
+    int have_ane_freq = probe_macos_pmgr_ane_freq(&ane_min_khz, &ane_max_khz, freq_src, sizeof(freq_src));
+
+    io_object_t svc;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+
+        ERL_NIF_TERM path_term;
+        if (copy_iokit_service_path(svc, env, &path_term, NULL, 0)) {
+            map_put(env, &dev, "id", path_term);
+        } else {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_path_unavailable"), *warnings_list);
+            *complete = 0;
+        }
+
+        /* Prefer parent device name (e.g. "ane0") over service class name ("H11ANE"). */
+        char name_buf[128] = "";
+        io_registry_entry_t parent = 0;
+        if (IORegistryEntryGetParentEntry(svc, kIOServicePlane, &parent) == KERN_SUCCESS && parent != 0) {
+            CFTypeRef pname_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("name"), kCFAllocatorDefault, 0);
+            if (pname_ref) {
+                cf_to_str(pname_ref, name_buf, sizeof(name_buf));
+                CFRelease(pname_ref);
+            }
+            CFTypeRef compat_ref = IORegistryEntryCreateCFProperty(parent, CFSTR("compatible"), kCFAllocatorDefault, 0);
+            char compat_buf[128];
+            if (compat_ref && cf_to_str(compat_ref, compat_buf, sizeof(compat_buf))) {
+                map_put_bin_key(env, &details, "dt.compatible", make_bin(env, compat_buf));
+            }
+            if (compat_ref) CFRelease(compat_ref);
+            IOObjectRelease(parent);
+        }
+        if (name_buf[0] == '\0') {
+            io_name_t io_name;
+            if (IORegistryEntryGetName(svc, io_name) == KERN_SUCCESS && io_name[0] != '\0') {
+                snprintf(name_buf, sizeof(name_buf), "%s", io_name);
+            } else {
+                snprintf(name_buf, sizeof(name_buf), "ane");
+            }
+        }
+        map_put(env, &dev, "name", make_bin(env, name_buf));
+        map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put_bin_key(env, &details, "iokit.class", make_bin(env, "H11ANEIn"));
+
+        char sbuf[256];
+        CFTypeRef drv_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0);
+        if (drv_ref && cf_to_str(drv_ref, sbuf, sizeof(sbuf))) {
+            map_put(env, &dev, "driver", make_bin(env, sbuf));
+        }
+        if (drv_ref) CFRelease(drv_ref);
+
+        CFTypeRef match_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("IONameMatched"), kCFAllocatorDefault, 0);
+        if (match_ref && cf_to_str(match_ref, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "iokit.name_matched", make_bin(env, sbuf));
+        }
+        if (match_ref) CFRelease(match_ref);
+
+        int fw_loaded = 0;
+        CFTypeRef fw_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("FirmwareLoaded"), kCFAllocatorDefault, 0);
+        if (fw_ref && cf_to_bool(fw_ref, &fw_loaded)) {
+            map_put(env, &dev, "state", enif_make_atom(env, fw_loaded ? "ready" : "needs_firmware"));
+        } else {
+            map_put(env, &dev, "state", enif_make_atom(env, "unknown"));
+        }
+        if (fw_ref) CFRelease(fw_ref);
+
+        CFTypeRef props_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("DeviceProperties"), kCFAllocatorDefault, 0);
+        if (props_ref && CFGetTypeID(props_ref) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef dict = (CFDictionaryRef)props_ref;
+            uint64_t uv = 0;
+            CFTypeRef v;
+
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyNumANECores"));
+            if (v && cf_to_u64(v, &uv) && uv > 0) {
+                map_put(env, &dev, "cores", enif_make_uint64(env, uv));
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyTypeANEArchitectureTypeStr"));
+            if (v && cf_to_str(v, sbuf, sizeof(sbuf))) {
+                map_put(env, &dev, "architecture", make_bin(env, sbuf));
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyANEVersion"));
+            if (v && cf_to_u64(v, &uv)) {
+                map_put_bin_key(env, &details, "iokit.ane_version", enif_make_uint64(env, uv));
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyANEMinorVersion"));
+            if (v && cf_to_u64(v, &uv)) {
+                map_put_bin_key(env, &details, "iokit.ane_minor_version", enif_make_uint64(env, uv));
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyANEHWBoardType"));
+            if (v && cf_to_u64(v, &uv)) {
+                map_put_bin_key(env, &details, "iokit.hw_board_type", enif_make_uint64(env, uv));
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyANEHWBoardSubType"));
+            if (v && cf_to_u64(v, &uv)) {
+                map_put_bin_key(env, &details, "iokit.hw_board_subtype", enif_make_uint64(env, uv));
+            }
+            v = CFDictionaryGetValue(dict, CFSTR("ANEDevicePropertyBondedModeSupported"));
+            if (v && cf_to_u64(v, &uv)) {
+                map_put_bin_key(env, &details, "iokit.bonded_mode_supported",
+                                enif_make_atom(env, uv != 0 ? "true" : "false"));
+            }
+        }
+        if (props_ref) CFRelease(props_ref);
+
+        if (have_ane_freq) {
+            map_put(env, &dev, "min_freq_khz", enif_make_uint64(env, ane_min_khz));
+            map_put(env, &dev, "max_freq_khz", enif_make_uint64(env, ane_max_khz));
+            map_put_bin_key(env, &details, "pmgr.freq_source", make_bin(env, freq_src));
+        }
+
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+        IOObjectRelease(svc);
+    }
+    if (!IOIteratorIsValid(iter)) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_registry_changed"), *warnings_list);
+        *complete = 0;
+    }
+
+    IOObjectRelease(iter);
+}
+
+static void probe_macos_usb(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOUSBHostDevice");
+    if (!matching) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_usb_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_usb_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    io_object_t svc;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        uint64_t vid = 0, pid = 0;
+        CFTypeRef vref = IORegistryEntryCreateCFProperty(svc, CFSTR("idVendor"), kCFAllocatorDefault, 0);
+        CFTypeRef pref = IORegistryEntryCreateCFProperty(svc, CFSTR("idProduct"), kCFAllocatorDefault, 0);
+        int has_ids = (vref && cf_to_u64(vref, &vid) && pref && cf_to_u64(pref, &pid));
+        if (vref) CFRelease(vref);
+        if (pref) CFRelease(pref);
+
+        if (!has_ids || !is_known_npu_usb((uint16_t)vid, (uint16_t)pid)) {
+            IOObjectRelease(svc);
+            continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM usb = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+
+        /* Use exact IOKit registry entry segment (e.g. "IOUSBHostDevice@10340000"). */
+        ERL_NIF_TERM path_term;
+        char name_buf[160] = "";
+        if (copy_iokit_service_path(svc, env, &path_term, name_buf, sizeof(name_buf))) {
+            map_put(env, &dev, "id", path_term);
+        } else {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_path_unavailable"), *warnings_list);
+            *complete = 0;
+        }
+        if (name_buf[0] == '\0') {
+            io_name_t io_name;
+            if (IORegistryEntryGetName(svc, io_name) == KERN_SUCCESS && io_name[0] != '\0') {
+                snprintf(name_buf, sizeof(name_buf), "%s", io_name);
+            } else {
+                snprintf(name_buf, sizeof(name_buf), "IOUSBHostDevice");
+            }
+        }
+        map_put(env, &dev, "name", make_bin(env, name_buf));
+        map_put(env, &dev, "bus", enif_make_atom(env, "usb"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 2));
+        map_put_bin_key(env, &details, "iokit.class", make_bin(env, "IOUSBHostDevice"));
+
+        map_put(env, &usb, "vendor_id", enif_make_uint64(env, vid));
+        map_put(env, &usb, "product_id", enif_make_uint64(env, pid));
+
+        uint64_t uv = 0;
+        CFTypeRef ref;
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("bcdDevice"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &usb, "bcd_device", enif_make_uint64(env, uv));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("bcdUSB"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &usb, "bcd_usb", enif_make_uint64(env, uv));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("USB Address"), kCFAllocatorDefault, 0);
+        if (!ref) ref = IORegistryEntryCreateCFProperty(svc, CFSTR("kUSBAddress"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &usb, "device_address", enif_make_uint64(env, uv));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("locationID"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &usb, "location_id", enif_make_uint64(env, uv));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("UsbLinkSpeed"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv) && uv > 0) {
+            map_put(env, &usb, "speed_bps", enif_make_uint64(env, uv));
+        }
+        if (ref) CFRelease(ref);
+
+        char sbuf[256];
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("USB Vendor Name"), kCFAllocatorDefault, 0);
+        if (!ref) ref = IORegistryEntryCreateCFProperty(svc, CFSTR("kUSBVendorString"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "usb.vendor_string", make_bin(env, sbuf));
+        }
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("USB Product Name"), kCFAllocatorDefault, 0);
+        if (!ref) ref = IORegistryEntryCreateCFProperty(svc, CFSTR("kUSBProductString"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_str(ref, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "usb.product_string", make_bin(env, sbuf));
+        }
+        if (ref) CFRelease(ref);
+
+        map_put(env, &dev, "usb", usb);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+        IOObjectRelease(svc);
+    }
+    if (!IOIteratorIsValid(iter)) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_registry_changed"), *warnings_list);
+        *complete = 0;
+    }
+
+    IOObjectRelease(iter);
+}
+
+static void probe_macos_pci(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOPCIDevice");
+    if (!matching) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_pci_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_pci_probe_failed"), *warnings_list);
+        *complete = 0;
+        return;
+    }
+
+    io_object_t svc;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        uint64_t vid = 0, did = 0;
+        CFTypeRef vref = IORegistryEntryCreateCFProperty(svc, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+        CFTypeRef dref = IORegistryEntryCreateCFProperty(svc, CFSTR("device-id"), kCFAllocatorDefault, 0);
+        int has_ids = (vref && cf_to_u64(vref, &vid) && dref && cf_to_u64(dref, &did));
+        if (vref) CFRelease(vref);
+        if (dref) CFRelease(dref);
+
+        if (!has_ids || !is_known_npu_pci((uint16_t)vid, (uint16_t)did)) {
+            IOObjectRelease(svc);
+            continue;
+        }
+        uint64_t pclass = 0;
+        CFTypeRef cref = IORegistryEntryCreateCFProperty(svc, CFSTR("class-code"), kCFAllocatorDefault, 0);
+        int is_bridge = (cref && cf_to_u64(cref, &pclass) && ((pclass >> 16) & 0xffu) == 0x06u);
+        if (cref) CFRelease(cref);
+        if (is_bridge) {
+            IOObjectRelease(svc);
+            continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM pci = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+
+        ERL_NIF_TERM path_term;
+        if (copy_iokit_service_path(svc, env, &path_term, NULL, 0)) {
+            map_put(env, &dev, "id", path_term);
+        } else {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_path_unavailable"), *warnings_list);
+            *complete = 0;
+        }
+
+        io_name_t io_name;
+        if (IORegistryEntryGetName(svc, io_name) == KERN_SUCCESS && io_name[0] != '\0') {
+            map_put(env, &dev, "name", make_bin(env, io_name));
+        } else {
+            map_put(env, &dev, "name", make_bin(env, "IOPCIDevice"));
+        }
+        map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 2));
+        map_put_bin_key(env, &details, "iokit.class", make_bin(env, "IOPCIDevice"));
+
+        map_put(env, &pci, "vendor_id", enif_make_uint64(env, vid & 0xffffu));
+        map_put(env, &pci, "device_id", enif_make_uint64(env, did & 0xffffu));
+
+        uint64_t uv = 0;
+        CFTypeRef ref;
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("subsystem-vendor-id"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &pci, "subsystem_vendor_id", enif_make_uint64(env, uv & 0xffffu));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("subsystem-id"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &pci, "subsystem_device_id", enif_make_uint64(env, uv & 0xffffu));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("revision-id"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &pci, "revision", enif_make_uint64(env, uv & 0xffu));
+        if (ref) CFRelease(ref);
+
+        ref = IORegistryEntryCreateCFProperty(svc, CFSTR("class-code"), kCFAllocatorDefault, 0);
+        if (ref && cf_to_u64(ref, &uv)) map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
+        if (ref) CFRelease(ref);
+
+        map_put(env, &dev, "pci", pci);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+        IOObjectRelease(svc);
+    }
+    if (!IOIteratorIsValid(iter)) {
+        *warnings_list = enif_make_list_cell(env, make_bin(env, "iokit_registry_changed"), *warnings_list);
+        *complete = 0;
+    }
+
+    IOObjectRelease(iter);
+}
+
+static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
+    ERL_NIF_TERM root = enif_make_new_map(env);
+    map_put(env, &root, "os", make_host_os(env));
+    map_put(env, &root, "arch", make_host_arch(env));
+    add_kernel_release(env, &root);
+
+    ERL_NIF_TERM devices = enif_make_list(env, 0);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+    int complete = 1;
+
+    probe_macos_ane(env, &devices, &warnings, &complete);
+    probe_macos_usb(env, &devices, &warnings, &complete);
+    probe_macos_pci(env, &devices, &warnings, &complete);
+
+    map_put(env, &root, "complete", enif_make_atom(env, complete ? "true" : "false"));
+    map_put(env, &root, "warnings", warnings);
+    map_put(env, &root, "raw_devices", devices);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
+}
+
+#endif /* __APPLE__ */
+
+/* ---------------- Linux Probe (Safe Read-Only Sysfs Allowlist) ---------------- */
+
+#if defined(__linux__)
+
+static int copy_str_bounded(char *out, size_t cap, const char *src) {
+    if (!out || !src || cap == 0) return 0;
+    size_t len = strlen(src);
+    if (len == 0 || len >= cap) return 0;
+    memcpy(out, src, len + 1);
+    return 1;
+}
+
+static int join_path(char *out, size_t cap, const char *a, const char *b) {
+    if (!out || !a || !b || cap == 0) return 0;
+    size_t alen = strlen(a);
+    size_t blen = strlen(b);
+    if (alen + blen + 1 > cap) return 0;
+    memcpy(out, a, alen);
+    memcpy(out + alen, b, blen + 1);
+    return 1;
+}
+
+static int join_path3(char *out, size_t cap, const char *a, const char *b, const char *c) {
+    if (!out || !a || !b || !c || cap == 0) return 0;
+    size_t alen = strlen(a);
+    size_t blen = strlen(b);
+    size_t clen = strlen(c);
+    if (alen + blen + clen + 1 > cap) return 0;
+    memcpy(out, a, alen);
+    memcpy(out + alen, b, blen);
+    memcpy(out + alen + blen, c, clen + 1);
+    return 1;
+}
+
+static int read_file_str(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                     buf[n - 1] == ' '  || buf[n - 1] == '\t' || buf[n - 1] == '\0')) {
+        buf[--n] = '\0';
+    }
+    return n > 0;
+}
+
+static int read_file_u64_base(const char *path, int base, uint64_t *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(buf, &end, base);
+    if (errno != 0 || end == buf) return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static int read_file_i64(const char *path, int64_t *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(buf, &end, 0);
+    if (errno != 0 || end == buf) return 0;
+    *out = (int64_t)v;
+    return 1;
+}
+
+static int read_link_basename(const char *link_path, char *buf, size_t cap) {
+    char tmp[PATH_MAX];
+    ssize_t n = readlink(link_path, tmp, sizeof(tmp) - 1);
+    if (n <= 0) return 0;
+    tmp[n] = '\0';
+    const char *base = strrchr(tmp, '/');
+    base = base ? (base + 1) : tmp;
+    return copy_str_bounded(buf, cap, base);
+}
+
+static int resolve_sysfs_realpath_buf(const char *path, char *out, size_t cap) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return 0;
+    if (strncmp(resolved, "/sys/", 5) != 0) return 0;
+    return copy_str_bounded(out, cap, resolved);
+}
+
+static int is_sysfs_device_symlink(const char *path) {
+    struct stat st;
+    return (lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+}
+
+static DIR *open_sysfs_dir(
+    const char *path,
+    const char *label,
+    ErlNifEnv *env,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = opendir(path);
+    if (!d && errno != ENOENT && errno != ENOTDIR) {
+        char wbuf[128];
+        if (join_path(wbuf, sizeof(wbuf), "sysfs_dir_unreadable:", label)) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+        }
+        *complete = 0;
+    }
+    return d;
+}
+
+static void attach_numa_node(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *dev) {
+    char path[PATH_MAX];
+    int64_t iv = 0;
+    if (join_path(path, sizeof(path), dev_dir, "/numa_node") && read_file_i64(path, &iv) && iv >= 0) {
+        map_put(env, dev, "numa_node", enif_make_int64(env, iv));
+    }
+}
+
+static int read_dt_compatible(const char *dev_dir, char *buf, size_t cap) {
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), dev_dir, "/of_node/compatible")) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    if (n == 0) return 0;
+    buf[n] = '\0';
+    return strlen(buf) > 0;
+}
+
+static int read_uevent_field(const char *dev_dir, const char *prefix, char *out, size_t cap) {
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), dev_dir, "/uevent")) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t plen = strlen(prefix);
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, prefix, plen) == 0) {
+            char *val = line + plen;
+            size_t len = strlen(val);
+            while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r')) val[--len] = '\0';
+            if (len > 0 && copy_str_bounded(out, cap, val)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void read_driver_and_version(
+    ErlNifEnv *env,
+    const char *dev_dir,
+    ERL_NIF_TERM *dev,
+    char *driver_out,
+    size_t driver_cap
+) {
+    char drv_link[PATH_MAX];
+    char drv_name[128] = "";
+    if (!join_path(drv_link, sizeof(drv_link), dev_dir, "/driver")) return;
+    if (read_link_basename(drv_link, drv_name, sizeof(drv_name))) {
+        map_put(env, dev, "driver", make_bin(env, drv_name));
+        if (driver_out && driver_cap > 0) {
+            copy_str_bounded(driver_out, driver_cap, drv_name);
+        }
+        char ver_path[PATH_MAX];
+        char ver_buf[128];
+        if (join_path(ver_path, sizeof(ver_path), dev_dir, "/driver/module/version") &&
+            read_file_str(ver_path, ver_buf, sizeof(ver_buf))) {
+            map_put(env, dev, "driver_version", make_bin(env, ver_buf));
+        }
+    }
+}
+
+static void read_iommu_group_into_list(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *groups_list) {
+    char path[PATH_MAX];
+    char base[64];
+    if (!join_path(path, sizeof(path), dev_dir, "/iommu_group")) return;
+    if (read_link_basename(path, base, sizeof(base))) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long gid = strtoul(base, &end, 10);
+        if (errno == 0 && end != base && *end == '\0') {
+            *groups_list = enif_make_list_cell(env, enif_make_uint64(env, (uint64_t)gid), *groups_list);
+        }
+    }
+}
+
+static void read_devfreq_info(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *dev) {
+    char df_root[PATH_MAX];
+    if (!join_path(df_root, sizeof(df_root), dev_dir, "/devfreq")) return;
+    DIR *d = opendir(df_root);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char df_dir[PATH_MAX];
+        if (!join_path3(df_dir, sizeof(df_dir), df_root, "/", ent->d_name)) continue;
+
+        uint64_t min_hz = 0, max_hz = 0;
+        char avail_path[PATH_MAX];
+        if (join_path(avail_path, sizeof(avail_path), df_dir, "/available_frequencies")) {
+            FILE *f = fopen(avail_path, "r");
+            if (f) {
+                char avail_buf[8192];
+                size_t n = fread(avail_buf, 1, sizeof(avail_buf) - 1, f);
+                int truncated = (n == sizeof(avail_buf) - 1 && fgetc(f) != EOF);
+                fclose(f);
+                if (truncated) {
+                    /* Discard any trailing partial token if the file exceeded the buffer. */
+                    while (n > 0 && !isspace((unsigned char)avail_buf[n - 1])) n--;
+                }
+                avail_buf[n] = '\0';
+                const char *p = avail_buf;
+                while (*p) {
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (!*p) break;
+                    char *end = NULL;
+                    errno = 0;
+                    unsigned long long hz = strtoull(p, &end, 10);
+                    if (errno == 0 && end != p && (*end == '\0' || isspace((unsigned char)*end)) &&
+                        hz >= 1000000ULL && hz <= 100000000000ULL) {
+                        if (min_hz == 0 || (uint64_t)hz < min_hz) min_hz = (uint64_t)hz;
+                        if ((uint64_t)hz > max_hz) max_hz = (uint64_t)hz;
+                        p = end;
+                    } else {
+                        while (*p && !isspace((unsigned char)*p)) p++;
+                    }
+                }
+            }
+        }
+        if (min_hz > 0) map_put(env, dev, "min_freq_khz", enif_make_uint64(env, min_hz / 1000ULL));
+        if (max_hz > 0) map_put(env, dev, "max_freq_khz", enif_make_uint64(env, max_hz / 1000ULL));
+
+        char cur_path[PATH_MAX];
+        uint64_t cur_hz = 0;
+        if (join_path(cur_path, sizeof(cur_path), df_dir, "/cur_freq") &&
+            read_file_u64_base(cur_path, 10, &cur_hz) && cur_hz >= 1000000ULL) {
+            map_put(env, dev, "cur_freq_khz", enif_make_uint64(env, cur_hz / 1000ULL));
+        }
+        break;
+    }
+    closedir(d);
+}
+
+static void attach_device_node_access(
+    ErlNifEnv *env,
+    const char *dev_path,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *warnings_list
+) {
+    struct stat st;
+    if (lstat(dev_path, &st) == 0) {
+        map_put(env, dev, "device_path", make_bin(env, dev_path));
+        int ok = (access(dev_path, R_OK | W_OK) == 0);
+        map_put(env, dev, "accessible", enif_make_atom(env, ok ? "true" : "false"));
+    } else {
+        char wbuf[512];
+        if (join_path(wbuf, sizeof(wbuf), "missing_device_node:", dev_path)) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+        }
+    }
+}
+
+static int is_pci_device_dir(const char *dev_dir) {
+    char link_path[PATH_MAX];
+    char sub[64];
+    if (!join_path(link_path, sizeof(link_path), dev_dir, "/subsystem")) return 0;
+    return (read_link_basename(link_path, sub, sizeof(sub)) && strcmp(sub, "pci") == 0);
+}
+
+static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *dev) {
+    ERL_NIF_TERM pci = enif_make_new_map(env);
+    char path[PATH_MAX];
+    char sbuf[128];
+    uint64_t uv = 0;
+
+    if (read_uevent_field(pci_dir, "PCI_SLOT_NAME=", sbuf, sizeof(sbuf))) {
+        map_put(env, &pci, "slot", make_bin(env, sbuf));
+    } else {
+        const char *base = strrchr(pci_dir, '/');
+        if (base && base[1] != '\0') map_put(env, &pci, "slot", make_bin(env, base + 1));
+    }
+
+    if (join_path(path, sizeof(path), pci_dir, "/vendor") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "vendor_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/device") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "device_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/subsystem_vendor") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "subsystem_vendor_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/subsystem_device") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "subsystem_device_id", enif_make_uint64(env, uv & 0xffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/revision") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "revision", enif_make_uint64(env, uv & 0xffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/class") && read_file_u64_base(path, 0, &uv))
+        map_put(env, &pci, "pci_class", enif_make_uint64(env, uv & 0xffffffu));
+
+    if (join_path(path, sizeof(path), pci_dir, "/current_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
+        map_put(env, &pci, "current_link_speed_raw", make_bin(env, sbuf));
+
+    if (join_path(path, sizeof(path), pci_dir, "/current_link_width") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, &pci, "current_link_width", enif_make_uint64(env, uv));
+
+    if (join_path(path, sizeof(path), pci_dir, "/max_link_speed") && read_file_str(path, sbuf, sizeof(sbuf)))
+        map_put(env, &pci, "max_link_speed_raw", make_bin(env, sbuf));
+
+    if (join_path(path, sizeof(path), pci_dir, "/max_link_width") && read_file_u64_base(path, 10, &uv) && uv > 0)
+        map_put(env, &pci, "max_link_width", enif_make_uint64(env, uv));
+
+    map_put(env, dev, "pci", pci);
+}
+
+static void attach_dev_major_minor(ErlNifEnv *env, const char *class_dev_dir, ERL_NIF_TERM *details) {
+    char path[PATH_MAX];
+    char buf[64];
+    if (join_path(path, sizeof(path), class_dev_dir, "/dev") && read_file_str(path, buf, sizeof(buf))) {
+        unsigned int maj = 0, min = 0;
+        if (sscanf(buf, "%u:%u", &maj, &min) == 2) {
+            map_put_bin_key(env, details, "linux.dev_major", enif_make_uint(env, maj));
+            map_put_bin_key(env, details, "linux.dev_minor", enif_make_uint(env, min));
+        }
+    }
+}
+
+static void enrich_rocket_rknn_cores(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *dev,
+    ERL_NIF_TERM *details,
+    ERL_NIF_TERM *groups_list,
+    ERL_NIF_TERM *claimed_list
+) {
+    const char *drv_dirs[2] = {
+        "/sys/bus/platform/drivers/rocket",
+        "/sys/bus/platform/drivers/rknpu"
+    };
+    const char *drv_names[2] = {"rocket", "rknpu"};
+
+    for (int idx = 0; idx < 2; idx++) {
+        DIR *d = opendir(drv_dirs[idx]);
+        if (!d) continue;
+
+        ERL_NIF_TERM core_nodes = enif_make_list(env, 0);
+        unsigned int core_cnt = 0;
+        char first_compat[128] = "";
+
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            if (strcmp(ent->d_name, "module") == 0) continue;
+            char entry_path[PATH_MAX];
+            char resolved[PATH_MAX];
+            if (!join_path3(entry_path, sizeof(entry_path), drv_dirs[idx], "/", ent->d_name)) continue;
+            if (!is_sysfs_device_symlink(entry_path)) continue;
+            if (!resolve_sysfs_realpath_buf(entry_path, resolved, sizeof(resolved))) continue;
+
+            core_cnt++;
+            core_nodes = enif_make_list_cell(env, make_bin(env, ent->d_name), core_nodes);
+            *claimed_list = enif_make_list_cell(env, make_bin(env, resolved), *claimed_list);
+            read_iommu_group_into_list(env, resolved, groups_list);
+            if (first_compat[0] == '\0') {
+                read_dt_compatible(resolved, first_compat, sizeof(first_compat));
+            }
+        }
+        closedir(d);
+
+        if (core_cnt > 0) {
+            map_put(env, dev, "driver", make_bin(env, drv_names[idx]));
+            char ver_path[PATH_MAX];
+            char ver_buf[128];
+            if (join_path(ver_path, sizeof(ver_path), drv_dirs[idx], "/module/version") &&
+                read_file_str(ver_path, ver_buf, sizeof(ver_buf))) {
+                map_put(env, dev, "driver_version", make_bin(env, ver_buf));
+            }
+            map_put(env, dev, "cores", enif_make_uint(env, core_cnt));
+            map_put_bin_key(env, details, "linux.core_nodes", core_nodes);
+            if (first_compat[0] != '\0') {
+                map_put_bin_key(env, details, "dt.compatible", make_bin(env, first_compat));
+            }
+            break;
+        }
+    }
+}
+
+static void probe_linux_accel(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/class/accel", "accel", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char cdir[PATH_MAX];
+        char dev_link[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/accel/", ent->d_name)) continue;
+        if (!join_path(dev_link, sizeof(dev_link), cdir, "/device")) continue;
+
+        if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(cdir, phys_dir, sizeof(phys_dir))) {
+                *warnings_list = enif_make_list_cell(env, make_bin(env, "vanished_sysfs_device:accel"), *warnings_list);
+                continue;
+            }
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM groups = enif_make_list(env, 0);
+        ERL_NIF_TERM claimed = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "accel"));
+        attach_dev_major_minor(env, cdir, &details);
+
+        char dev_node[320];
+        if (join_path(dev_node, sizeof(dev_node), "/dev/accel/", ent->d_name)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+
+        if (is_pci_device_dir(phys_dir)) {
+            map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+            attach_pci_info(env, phys_dir, &dev);
+        } else {
+            map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        }
+        attach_numa_node(env, phys_dir, &dev);
+
+        char drv_name[128] = "";
+        read_driver_and_version(env, phys_dir, &dev, drv_name, sizeof(drv_name));
+        read_iommu_group_into_list(env, phys_dir, &groups);
+        read_devfreq_info(env, phys_dir, &dev);
+
+        char sbuf[256];
+        char mpath[PATH_MAX];
+        if (join_path(mpath, sizeof(mpath), phys_dir, "/modalias") &&
+            read_file_str(mpath, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+            if (drv_name[0] == '\0' && strcmp(sbuf, "platform:rknn") == 0) {
+                enrich_rocket_rknn_cores(env, &dev, &details, &groups, &claimed);
+            }
+        }
+        if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+        }
+
+        map_put(env, &dev, "iommu_groups", groups);
+        map_put(env, &dev, "claimed_paths", claimed);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static void probe_linux_hailo(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/class/hailo_chardev", "hailo_chardev", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char cdir[PATH_MAX];
+        char dev_link[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/hailo_chardev/", ent->d_name)) continue;
+        if (!join_path(dev_link, sizeof(dev_link), cdir, "/device")) continue;
+
+        if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(cdir, phys_dir, sizeof(phys_dir))) {
+                *warnings_list = enif_make_list_cell(env, make_bin(env, "vanished_sysfs_device:hailo_chardev"), *warnings_list);
+                continue;
+            }
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM groups = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "hailo_chardev"));
+        attach_dev_major_minor(env, cdir, &details);
+
+        char dev_node[320];
+        if (join_path(dev_node, sizeof(dev_node), "/dev/", ent->d_name)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+
+        if (is_pci_device_dir(phys_dir)) {
+            map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+            attach_pci_info(env, phys_dir, &dev);
+        } else {
+            map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        }
+        attach_numa_node(env, phys_dir, &dev);
+
+        read_driver_and_version(env, phys_dir, &dev, NULL, 0);
+        read_iommu_group_into_list(env, phys_dir, &groups);
+
+        char fpath[PATH_MAX];
+        char sbuf[128];
+        if (join_path(fpath, sizeof(fpath), cdir, "/accelerator_type") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "hailo.accelerator_type", make_bin(env, sbuf));
+        }
+        if (join_path(fpath, sizeof(fpath), cdir, "/board_location") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "hailo.board_location", make_bin(env, sbuf));
+        }
+        if (join_path(fpath, sizeof(fpath), cdir, "/device_id") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "hailo.device_id", make_bin(env, sbuf));
+        }
+
+        map_put(env, &dev, "iommu_groups", groups);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static void probe_linux_apex(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/class/apex", "apex", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char cdir[PATH_MAX];
+        char dev_link[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/apex/", ent->d_name)) continue;
+        if (!join_path(dev_link, sizeof(dev_link), cdir, "/device")) continue;
+
+        if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(cdir, phys_dir, sizeof(phys_dir))) continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM groups = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "apex"));
+        attach_dev_major_minor(env, cdir, &details);
+
+        char dev_node[320];
+        if (join_path(dev_node, sizeof(dev_node), "/dev/", ent->d_name)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+
+        if (is_pci_device_dir(phys_dir)) {
+            map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+            attach_pci_info(env, phys_dir, &dev);
+        } else {
+            map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        }
+        attach_numa_node(env, phys_dir, &dev);
+
+        read_driver_and_version(env, phys_dir, &dev, NULL, 0);
+        read_iommu_group_into_list(env, phys_dir, &groups);
+        map_put(env, &dev, "iommu_groups", groups);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static void probe_linux_armchina_aipu(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/bus/platform/drivers/armchina", "armchina", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (strcmp(ent->d_name, "module") == 0) continue;
+        char entry_path[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path(entry_path, sizeof(entry_path), "/sys/bus/platform/drivers/armchina/", ent->d_name)) continue;
+        if (!is_sysfs_device_symlink(entry_path)) continue;
+        if (!resolve_sysfs_realpath_buf(entry_path, phys_dir, sizeof(phys_dir))) continue;
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM groups = enif_make_list(env, 0);
+        ERL_NIF_TERM claimed = enif_make_list(env, 0);
+        ERL_NIF_TERM core_nodes = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, "aipu"));
+        map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "misc"));
+
+        attach_device_node_access(env, "/dev/aipu", &dev, warnings_list);
+        attach_dev_major_minor(env, "/sys/class/misc/aipu", &details);
+        attach_numa_node(env, phys_dir, &dev);
+        read_driver_and_version(env, phys_dir, &dev, NULL, 0);
+        read_iommu_group_into_list(env, phys_dir, &groups);
+        read_devfreq_info(env, phys_dir, &dev);
+
+        char sbuf[256];
+        char fpath[PATH_MAX];
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/firmware_node/hid") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "acpi.hid", make_bin(env, sbuf));
+        }
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/modalias") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+        }
+        if (read_dt_compatible(phys_dir, sbuf, sizeof(sbuf))) {
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+        }
+
+        DIR *pd = opendir(phys_dir);
+        unsigned int core_cnt = 0;
+        if (pd) {
+            struct dirent *cent;
+            while ((cent = readdir(pd)) != NULL) {
+                if (strncmp(cent->d_name, "CIXH4010:", 9) == 0) {
+                    char cpath[PATH_MAX];
+                    char cres[PATH_MAX];
+                    core_cnt++;
+                    core_nodes = enif_make_list_cell(env, make_bin(env, cent->d_name), core_nodes);
+                    if (join_path3(cpath, sizeof(cpath), phys_dir, "/", cent->d_name) &&
+                        resolve_sysfs_realpath_buf(cpath, cres, sizeof(cres))) {
+                        claimed = enif_make_list_cell(env, make_bin(env, cres), claimed);
+                    }
+                }
+            }
+            closedir(pd);
+        }
+        if (core_cnt > 0) {
+            map_put(env, &dev, "cores", enif_make_uint(env, core_cnt));
+            map_put_bin_key(env, &details, "linux.core_nodes", core_nodes);
+        }
+
+        map_put(env, &dev, "iommu_groups", groups);
+        map_put(env, &dev, "claimed_paths", claimed);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static int is_qcom_cdsp_name(const char *name) {
+    /* Strict match ^cdsp[0-9]*$ -- excludes adsp, sdsp, slpi, mpss, cix-dsp-rproc. */
+    if (strncmp(name, "cdsp", 4) != 0) return 0;
+    for (const char *p = name + 4; *p != '\0'; p++) {
+        if (!isdigit((unsigned char)*p)) return 0;
+    }
+    return 1;
+}
+
+static void probe_linux_remoteproc_cdsp(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/class/remoteproc", "remoteproc", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char rdir[PATH_MAX];
+        char fpath[PATH_MAX];
+        char rname[64];
+        if (!join_path(rdir, sizeof(rdir), "/sys/class/remoteproc/", ent->d_name)) continue;
+        if (!join_path(fpath, sizeof(fpath), rdir, "/name")) continue;
+        if (!read_file_str(fpath, rname, sizeof(rname))) continue;
+        if (!is_qcom_cdsp_name(rname)) continue;
+
+        char dev_link[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path(dev_link, sizeof(dev_link), rdir, "/device")) continue;
+        if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
+            if (!resolve_sysfs_realpath_buf(rdir, phys_dir, sizeof(phys_dir))) continue;
+        }
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM groups = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, rname));
+        map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 1));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "remoteproc"));
+        map_put_bin_key(env, &details, "remoteproc.name", make_bin(env, rname));
+
+        char rstate[64];
+        if (join_path(fpath, sizeof(fpath), rdir, "/state") && read_file_str(fpath, rstate, sizeof(rstate))) {
+            map_put_bin_key(env, &details, "remoteproc.state", make_bin(env, rstate));
+            if (strcmp(rstate, "running") == 0 || strcmp(rstate, "attached") == 0) {
+                map_put(env, &dev, "state", enif_make_atom(env, "ready"));
+            } else if (strcmp(rstate, "offline") == 0 || strcmp(rstate, "detached") == 0) {
+                map_put(env, &dev, "state", enif_make_atom(env, "offline"));
+            } else if (strcmp(rstate, "crashed") == 0) {
+                map_put(env, &dev, "state", enif_make_atom(env, "crashed"));
+            } else {
+                map_put(env, &dev, "state", enif_make_atom(env, "unknown"));
+            }
+        } else {
+            map_put(env, &dev, "state", enif_make_atom(env, "unknown"));
+        }
+
+        char fwbuf[128];
+        if (join_path(fpath, sizeof(fpath), rdir, "/firmware") && read_file_str(fpath, fwbuf, sizeof(fwbuf))) {
+            map_put_bin_key(env, &details, "remoteproc.firmware", make_bin(env, fwbuf));
+        }
+
+        attach_numa_node(env, phys_dir, &dev);
+        read_driver_and_version(env, phys_dir, &dev, NULL, 0);
+        read_iommu_group_into_list(env, phys_dir, &groups);
+
+        char compat[128];
+        if (read_dt_compatible(phys_dir, compat, sizeof(compat))) {
+            map_put_bin_key(env, &details, "dt.compatible", make_bin(env, compat));
+        }
+
+        char dev_node[128];
+        if (join_path(dev_node, sizeof(dev_node), "/dev/fastrpc-", rname)) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        }
+
+        char sec_node[128];
+        struct stat st;
+        if (join_path3(sec_node, sizeof(sec_node), "/dev/fastrpc-", rname, "-secure") &&
+            lstat(sec_node, &st) == 0) {
+            map_put_bin_key(env, &details, "fastrpc.secure_device_path", make_bin(env, sec_node));
+        }
+
+        map_put(env, &dev, "iommu_groups", groups);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static void probe_linux_pci_allowlist(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/bus/pci/devices", "pci", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char pdir[PATH_MAX];
+        char vpath[PATH_MAX];
+        char dpath[PATH_MAX];
+        if (!join_path(pdir, sizeof(pdir), "/sys/bus/pci/devices/", ent->d_name)) continue;
+        if (!join_path(vpath, sizeof(vpath), pdir, "/vendor")) continue;
+        if (!join_path(dpath, sizeof(dpath), pdir, "/device")) continue;
+
+        uint64_t vid = 0, did = 0, pclass = 0;
+        if (!read_file_u64_base(vpath, 0, &vid) || !read_file_u64_base(dpath, 0, &did)) continue;
+        if (!is_known_npu_pci((uint16_t)vid, (uint16_t)did)) continue;
+        char cpath[PATH_MAX];
+        if (join_path(cpath, sizeof(cpath), pdir, "/class") &&
+            read_file_u64_base(cpath, 0, &pclass) && ((pclass >> 16) & 0xffu) == 0x06u) {
+            /* Never classify PCI bridges / root ports (base class 0x06) as NPUs. */
+            continue;
+        }
+
+        char phys_dir[PATH_MAX];
+        if (!resolve_sysfs_realpath_buf(pdir, phys_dir, sizeof(phys_dir))) continue;
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+        ERL_NIF_TERM groups = enif_make_list(env, 0);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 2));
+        map_put(env, &dev, "state", enif_make_atom(env, "unknown"));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "pci"));
+
+        attach_pci_info(env, phys_dir, &dev);
+        attach_numa_node(env, phys_dir, &dev);
+        read_driver_and_version(env, phys_dir, &dev, NULL, 0);
+        read_iommu_group_into_list(env, phys_dir, &groups);
+
+        map_put(env, &dev, "iommu_groups", groups);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static void probe_linux_usb_allowlist(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    DIR *d = open_sysfs_dir("/sys/bus/usb/devices", "usb", env, warnings_list, complete);
+    if (!d) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (strchr(ent->d_name, ':') != NULL || strncmp(ent->d_name, "usb", 3) == 0) continue;
+
+        char udir[PATH_MAX];
+        char vpath[PATH_MAX];
+        char ppath[PATH_MAX];
+        if (!join_path(udir, sizeof(udir), "/sys/bus/usb/devices/", ent->d_name)) continue;
+        if (!join_path(vpath, sizeof(vpath), udir, "/idVendor")) continue;
+        if (!join_path(ppath, sizeof(ppath), udir, "/idProduct")) continue;
+
+        uint64_t vid = 0, pid = 0;
+        if (!read_file_u64_base(vpath, 16, &vid) || !read_file_u64_base(ppath, 16, &pid)) continue;
+        if (!is_known_npu_usb((uint16_t)vid, (uint16_t)pid)) continue;
+
+        char phys_dir[PATH_MAX];
+        if (!resolve_sysfs_realpath_buf(udir, phys_dir, sizeof(phys_dir))) continue;
+
+        uint64_t busnum = 0, devnum = 0;
+        char bpath[PATH_MAX], npath[PATH_MAX];
+        if (!join_path(bpath, sizeof(bpath), phys_dir, "/busnum")) continue;
+        if (!join_path(npath, sizeof(npath), phys_dir, "/devnum")) continue;
+        int has_bus = read_file_u64_base(bpath, 10, &busnum);
+        int has_dev = read_file_u64_base(npath, 10, &devnum);
+        if (!has_bus || !has_dev) continue;
+
+        ERL_NIF_TERM dev = enif_make_new_map(env);
+        ERL_NIF_TERM usb = enif_make_new_map(env);
+        ERL_NIF_TERM details = enif_make_new_map(env);
+
+        map_put(env, &dev, "id", make_bin(env, phys_dir));
+        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "bus", enif_make_atom(env, "usb"));
+        map_put(env, &dev, "phase", enif_make_uint(env, 2));
+        map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "usb"));
+
+        map_put(env, &usb, "vendor_id", enif_make_uint64(env, vid));
+        map_put(env, &usb, "product_id", enif_make_uint64(env, pid));
+        map_put(env, &usb, "bus_number", enif_make_uint64(env, busnum));
+        map_put(env, &usb, "device_address", enif_make_uint64(env, devnum));
+        map_put(env, &usb, "port_path", make_bin(env, ent->d_name));
+
+        char fpath[PATH_MAX];
+        char sbuf[128];
+        uint64_t uv = 0;
+
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/bcdDevice") && read_file_u64_base(fpath, 16, &uv))
+            map_put(env, &usb, "bcd_device", enif_make_uint64(env, uv));
+
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/version") && read_file_str(fpath, sbuf, sizeof(sbuf)))
+            map_put(env, &usb, "version_raw", make_bin(env, sbuf));
+
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/speed") && read_file_str(fpath, sbuf, sizeof(sbuf)))
+            map_put(env, &usb, "speed_mbps_raw", make_bin(env, sbuf));
+
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/manufacturer") && read_file_str(fpath, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "usb.vendor_string", make_bin(env, sbuf));
+
+        if (join_path(fpath, sizeof(fpath), phys_dir, "/product") && read_file_str(fpath, sbuf, sizeof(sbuf)))
+            map_put_bin_key(env, &details, "usb.product_string", make_bin(env, sbuf));
+
+        char dev_node[64];
+        snprintf(dev_node, sizeof(dev_node), "/dev/bus/usb/%03llu/%03llu",
+                 (unsigned long long)busnum, (unsigned long long)devnum);
+        attach_device_node_access(env, dev_node, &dev, warnings_list);
+
+        map_put(env, &dev, "usb", usb);
+        map_put(env, &dev, "details", details);
+        *devices_list = enif_make_list_cell(env, dev, *devices_list);
+    }
+    closedir(d);
+}
+
+static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
+    struct stat st;
+    if (stat("/sys", &st) != 0) {
+        return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "sysfs_unavailable"));
+    }
+
+    ERL_NIF_TERM root = enif_make_new_map(env);
+    map_put(env, &root, "os", make_host_os(env));
+    map_put(env, &root, "arch", make_host_arch(env));
+    add_kernel_release(env, &root);
+
+    ERL_NIF_TERM devices = enif_make_list(env, 0);
+    ERL_NIF_TERM warnings = enif_make_list(env, 0);
+    int complete = 1;
+
+    /* Phase 1: Bound NPU devices across kernel subsystems */
+    probe_linux_accel(env, &devices, &warnings, &complete);
+    probe_linux_hailo(env, &devices, &warnings, &complete);
+    probe_linux_apex(env, &devices, &warnings, &complete);
+    probe_linux_armchina_aipu(env, &devices, &warnings, &complete);
+    probe_linux_remoteproc_cdsp(env, &devices, &warnings, &complete);
+
+    /* Phase 2: Explicit-allowlist PCI and USB discovery (deduped in Erlang normalizer) */
+    probe_linux_pci_allowlist(env, &devices, &warnings, &complete);
+    probe_linux_usb_allowlist(env, &devices, &warnings, &complete);
+
+    map_put(env, &root, "complete", enif_make_atom(env, complete ? "true" : "false"));
+    map_put(env, &root, "warnings", warnings);
+    map_put(env, &root, "raw_devices", devices);
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
+}
+
+#endif /* __linux__ */
+
+/* ---------------- NIF Entrypoints ---------------- */
+
+static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
+    return enif_make_atom(env, "true");
+}
+
+static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argv;
+    if (argc != 0) return enif_make_badarg(env);
+#if defined(__APPLE__)
+    return probe_macos(env);
+#elif defined(__linux__)
+    return probe_linux(env);
+#else
+    return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "unsupported_os"));
+#endif
+}
+
+static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
+    (void)env;
+    (void)priv_data;
+    (void)load_info;
+    return 0;
+}
+
+static int on_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
+    (void)env;
+    (void)priv_data;
+    (void)old_priv_data;
+    (void)load_info;
+    return 0;
+}
+
+static ErlNifFunc nif_funcs[] = {
+    {"is_loaded", 0, nif_is_loaded, 0},
+    {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND}
+};
+
+ERL_NIF_INIT(silico_npu_nif, nif_funcs, on_load, NULL, on_upgrade, NULL)
