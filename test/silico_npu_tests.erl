@@ -903,11 +903,15 @@ dual_coral_pcie_switch_regression_test() ->
          "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:03.0"},
         {"0001:02:07.0", "0x1b21", "0x1182", "0x1b21", "0x118f", "0x060400", "0x00", "-1",
          "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:07.0"},
+        %% Synthetic bridge with allowlisted Coral VID/DID and PCI bridge class 0x060400: must be excluded.
+        {"0001:02:09.0", "0x1ac1", "0x089a", "0x1ac1", "0x089a", "0x060400", "0x00", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:09.0"},
         {"0001:03:00.0", "0x1ac1", "0x089a", "0x1ac1", "0x089a", "0x0880ff", "0x00", "-1",
          "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:03.0/0001:03:00.0"},
         {"0001:04:00.0", "0x1ac1", "0x089a", "0x1ac1", "0x089a", "0x0880ff", "0x00", "-1",
          "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:07.0/0001:04:00.0"}
     ],
+    ?assertEqual(false, silico_npu_linux_pure:is_allowlisted_pci_device(16#1ac1, 16#089a, 16#089a, 16#060400)),
     TmpRoot = filename:join(tmp_base_dir(), "silico_npu_dual_coral_" ++ integer_to_list(erlang:unique_integer([positive]))),
     ok = filelib:ensure_dir(filename:join(TmpRoot, "x")),
     try
@@ -1028,7 +1032,70 @@ pci_edge_input_parsing_test() ->
         ?assertNot(maps:is_key(pci_class, PciMap)),
         ?assertNot(maps:is_key(current_link_width, PciMap)),
         ?assertNot(maps:is_key(max_link_width, PciMap)),
-        ?assertEqual(undefined, Numa)
+        ?assertEqual(undefined, Numa),
+
+        %% CRLF trim, trailing NUL, vertical-tab/form-feed sign bypass, embedded NUL, and double-prefix edge inputs
+        CrlfDir = filename:join(TmpRoot, "0001:04:00.0"),
+        EdgeDir = filename:join(TmpRoot, "0001:05:00.0"),
+        ok = filelib:ensure_dir(filename:join(CrlfDir, "x")),
+        ok = filelib:ensure_dir(filename:join(EdgeDir, "x")),
+        ok = file:write_file(filename:join(CrlfDir, "vendor"), <<"0x1ac1\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "device"), <<" 089a\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "current_link_width"), <<"16\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "max_link_width"), <<"4", 0, "\r\n">>),
+        ok = file:write_file(filename:join(CrlfDir, "numa_node"), <<"0\r\n">>),
+        {CrlfPci, CrlfNuma} = silico_npu_linux_pure:read_pci_info(CrlfDir),
+        ?assertEqual(16#1ac1, maps:get(vendor_id, CrlfPci)),
+        ?assertEqual(16#089a, maps:get(device_id, CrlfPci)),
+        ?assertEqual(16, maps:get(current_link_width, CrlfPci)),
+        ?assertEqual(4, maps:get(max_link_width, CrlfPci)),
+        ?assertEqual(0, CrlfNuma),
+
+        ok = file:write_file(filename:join(EdgeDir, "vendor"), <<12, "1ac1\n">>),
+        ok = file:write_file(filename:join(EdgeDir, "device"), <<"0x0x089a\n">>),
+        ok = file:write_file(filename:join(EdgeDir, "subsystem_vendor"), <<"1", 0, "X">>),
+        ok = file:write_file(filename:join(EdgeDir, "current_link_width"), <<11, "-1">>),
+        ok = file:write_file(filename:join(EdgeDir, "max_link_width"), <<12, "+16">>),
+        ok = file:write_file(filename:join(EdgeDir, "revision"), <<(binary:copy(<<"0">>, 62))/binary, "1x">>),
+        ok = file:write_file(filename:join(EdgeDir, "numa_node"), <<"+0\n">>),
+        {EdgePci, EdgeNuma} = silico_npu_linux_pure:read_pci_info(EdgeDir),
+        ?assertNot(maps:is_key(vendor_id, EdgePci)),
+        ?assertNot(maps:is_key(device_id, EdgePci)),
+        ?assertNot(maps:is_key(subsystem_vendor_id, EdgePci)),
+        ?assertNot(maps:is_key(current_link_width, EdgePci)),
+        ?assertNot(maps:is_key(max_link_width, EdgePci)),
+        ?assertNot(maps:is_key(revision, EdgePci)),
+        ?assertEqual(undefined, EdgeNuma),
+
+        %% Strict dev major:minor grammar and UINT_MAX bounds
+        DevFile = filename:join(TmpRoot, "dev"),
+        ok = file:write_file(DevFile, <<"261:0\r\n">>),
+        ?assertEqual({261, 0}, silico_npu_linux_pure:read_dev_major_minor(DevFile)),
+        ok = file:write_file(DevFile, <<"0:4294967295\n">>),
+        ?assertEqual({0, 4294967295}, silico_npu_linux_pure:read_dev_major_minor(DevFile)),
+        lists:foreach(
+            fun(Bad) ->
+                ok = file:write_file(DevFile, Bad),
+                ?assertEqual(undefined, silico_npu_linux_pure:read_dev_major_minor(DevFile))
+            end,
+            [
+                <<"+8:1\n">>,
+                <<"1:-0\n">>,
+                <<"4294967296:0\n">>,
+                <<"0:4294967296\n">>,
+                <<"8: 1\n">>,
+                <<"1: +2\n">>,
+                <<"8:1:2\n">>,
+                <<11, "8:1\n">>,
+                <<"8:", 12, "1\n">>,
+                <<"8:1", 0, "x">>
+            ]
+        ),
+
+        %% USB dev node formatting never overflows into "***"
+        ?assertEqual("/dev/bus/usb/001/002", silico_npu_linux_pure:format_usb_dev_node(1, 2)),
+        ?assertEqual("/dev/bus/usb/012/345", silico_npu_linux_pure:format_usb_dev_node(12, 345)),
+        ?assertEqual("/dev/bus/usb/1000/001", silico_npu_linux_pure:format_usb_dev_node(1000, 1))
     after
         _ = file:del_dir_r(TmpRoot)
     end.
@@ -1037,7 +1104,9 @@ extract_c_fn_body(Bin, StartMarker, EndMarker) ->
     {SPos, _} = binary:match(Bin, StartMarker),
     AfterStart = binary:part(Bin, SPos, byte_size(Bin) - SPos),
     {EPos, _} = binary:match(AfterStart, EndMarker),
-    binary:part(AfterStart, 0, EPos).
+    Body0 = binary:part(AfterStart, 0, EPos),
+    Body1 = re:replace(Body0, <<"/\\*.*?\\*/">>, <<>>, [global, dotall, {return, binary}]),
+    re:replace(Body1, <<"//[^\n]*">>, <<>>, [global, {return, binary}]).
 
 extract_c_usb_ids(CBin) ->
     Body = extract_c_fn_body(CBin, <<"static int is_known_npu_usb(">>, <<"return 0;">>),
@@ -1143,7 +1212,7 @@ extract_norm_pci_ids(NormBin) ->
                             Vid = list_to_integer(V, 16),
                             Did = list_to_integer(D, 16),
                             case {Vid, Did} of
-                                {16#1ae0, 16#0027} -> [{Vid, Did, 16#004e}, {Vid, Did, 16#004f}];
+                                {16#1ae0, 16#0027} -> [];
                                 _ -> [{Vid, Did, 0}]
                             end;
                         nomatch ->

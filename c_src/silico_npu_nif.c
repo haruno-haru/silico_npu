@@ -177,6 +177,13 @@ static int cf_to_u64(CFTypeRef ref, uint64_t *out) {
             *out = (uint64_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
             return 1;
         }
+        if (len == 3) {
+            uint32_t v = (uint32_t)p[0]
+                | ((uint32_t)p[1] << 8)
+                | ((uint32_t)p[2] << 16);
+            *out = (uint64_t)v;
+            return 1;
+        }
         if (len == 4) {
             uint32_t v = (uint32_t)p[0]
                 | ((uint32_t)p[1] << 8)
@@ -225,7 +232,7 @@ static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
         memcpy(buf, p, n);
         buf[n] = '\0';
         while (n > 0 && buf[n - 1] == '\0') n--;
-        if (n == 0) {
+        if (n == 0 || buf[0] == '\0') {
             buf[0] = '\0';
             return 0;
         }
@@ -768,9 +775,13 @@ static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
     if (!enif_make_reverse_list(env, devices, &ordered_devices)) {
         ordered_devices = devices;
     }
+    ERL_NIF_TERM ordered_warnings = warnings;
+    if (!enif_make_reverse_list(env, warnings, &ordered_warnings)) {
+        ordered_warnings = warnings;
+    }
 
     map_put(env, &root, "complete", enif_make_atom(env, complete ? "true" : "false"));
-    map_put(env, &root, "warnings", warnings);
+    map_put(env, &root, "warnings", ordered_warnings);
     map_put(env, &root, "raw_devices", ordered_devices);
     return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
 }
@@ -811,55 +822,106 @@ static int join_path3(char *out, size_t cap, const char *a, const char *b, const
     return 1;
 }
 
-static int read_file_str(const char *path, char *buf, size_t cap) {
-    if (!path || !buf || cap == 0) return 0;
+static int is_ascii_trim_byte(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0';
+}
+
+static int read_file_str_ex(const char *path, char *buf, size_t cap, int reject_truncated) {
+    if (!buf || cap == 0) return 0;
     buf[0] = '\0';
-    FILE *f = fopen(path, "r");
+    if (!path) return 0;
+    FILE *f = fopen(path, "rb");
     if (!f) return 0;
     size_t n = fread(buf, 1, cap - 1, f);
+    int io_err = ferror(f);
+    int truncated = 0;
+    if (!io_err && reject_truncated && n == cap - 1) {
+        int extra = fgetc(f);
+        if (ferror(f)) {
+            io_err = 1;
+        } else if (extra != EOF) {
+            truncated = 1;
+        }
+    }
     fclose(f);
+    if (io_err || truncated || n == 0) {
+        buf[0] = '\0';
+        return 0;
+    }
     buf[n] = '\0';
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
-                     buf[n - 1] == ' '  || buf[n - 1] == '\t' || buf[n - 1] == '\0')) {
+    while (n > 0 && is_ascii_trim_byte((unsigned char)buf[n - 1])) {
         buf[--n] = '\0';
     }
     size_t start = 0;
-    while (start < n && (buf[start] == ' ' || buf[start] == '\t' ||
-                         buf[start] == '\r' || buf[start] == '\n' || buf[start] == '\0')) {
+    while (start < n && is_ascii_trim_byte((unsigned char)buf[start])) {
         start++;
     }
     if (start > 0) {
         n -= start;
         memmove(buf, buf + start, n + 1);
     }
-    return n > 0 && buf[0] != '\0';
+    if (n == 0 || memchr(buf, '\0', n) != NULL) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
+static int read_file_str(const char *path, char *buf, size_t cap) {
+    return read_file_str_ex(path, buf, cap, 0);
 }
 
 static int parse_u64_str(const char *s, int base, uint64_t *out) {
-    if (!s || s[0] == '\0' || s[0] == '-' || s[0] == '+') return 0;
+    if (!s || !out || s[0] == '\0') return 0;
+    const char *p = s;
+    if (base == 16) {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            p += 2;
+        }
+        if (p[0] == '\0') return 0;
+        for (const char *q = p; *q != '\0'; q++) {
+            if (!isxdigit((unsigned char)*q)) return 0;
+        }
+    } else if (base == 10) {
+        for (const char *q = p; *q != '\0'; q++) {
+            if (!isdigit((unsigned char)*q)) return 0;
+        }
+    } else {
+        return 0;
+    }
     char *end = NULL;
     errno = 0;
-    unsigned long long v = strtoull(s, &end, base);
-    if (errno != 0 || end == s || *end != '\0') return 0;
+    unsigned long long v = strtoull(p, &end, base);
+    if (errno != 0 || end == p || *end != '\0') return 0;
     *out = (uint64_t)v;
     return 1;
 }
 
+static int parse_i64_str(const char *s, int64_t *out) {
+    if (!s || !out || s[0] == '\0') return 0;
+    const char *p = (s[0] == '-') ? (s + 1) : s;
+    if (p[0] == '\0') return 0;
+    for (const char *q = p; *q != '\0'; q++) {
+        if (!isdigit((unsigned char)*q)) return 0;
+    }
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return 0;
+    *out = (int64_t)v;
+    return 1;
+}
+
 static int read_file_u64_base(const char *path, int base, uint64_t *out) {
-    char buf[64] = "";
-    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    char buf[128] = "";
+    if (!read_file_str_ex(path, buf, sizeof(buf), 1)) return 0;
     return parse_u64_str(buf, base, out);
 }
 
 static int read_file_i64(const char *path, int64_t *out) {
-    char buf[64] = "";
-    if (!read_file_str(path, buf, sizeof(buf))) return 0;
-    char *end = NULL;
-    errno = 0;
-    long long v = strtoll(buf, &end, 10);
-    if (errno != 0 || end == buf || *end != '\0') return 0;
-    *out = (int64_t)v;
-    return 1;
+    char buf[128] = "";
+    if (!read_file_str_ex(path, buf, sizeof(buf), 1)) return 0;
+    return parse_i64_str(buf, out);
 }
 
 static int read_link_basename(const char *link_path, char *buf, size_t cap) {
@@ -900,6 +962,71 @@ static DIR *open_sysfs_dir(
         *complete = 0;
     }
     return d;
+}
+
+typedef struct {
+    char **names;
+    size_t count;
+} DirEntryList;
+
+static int cmp_cstr_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static void free_dir_entry_list(DirEntryList *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; i++) {
+        enif_free(list->names[i]);
+    }
+    if (list->names) enif_free(list->names);
+    list->names = NULL;
+    list->count = 0;
+}
+
+static int read_sorted_sysfs_dir(
+    const char *path,
+    const char *label,
+    ErlNifEnv *env,
+    ERL_NIF_TERM *warnings_list,
+    int *complete,
+    DirEntryList *out
+) {
+    out->names = NULL;
+    out->count = 0;
+    DIR *d = open_sysfs_dir(path, label, env, warnings_list, complete);
+    if (!d) return 0;
+
+    size_t cap = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        size_t len = strlen(ent->d_name);
+        char *dup = (char *)enif_alloc(len + 1);
+        if (!dup) continue;
+        memcpy(dup, ent->d_name, len + 1);
+        if (out->count == cap) {
+            size_t new_cap = cap ? cap * 2 : 16;
+            char **next = (char **)enif_alloc(new_cap * sizeof(char *));
+            if (!next) {
+                enif_free(dup);
+                continue;
+            }
+            if (out->names) {
+                memcpy(next, out->names, out->count * sizeof(char *));
+                enif_free(out->names);
+            }
+            out->names = next;
+            cap = new_cap;
+        }
+        out->names[out->count++] = dup;
+    }
+    closedir(d);
+    if (out->count > 1) {
+        qsort(out->names, out->count, sizeof(char *), cmp_cstr_ptr);
+    }
+    return 1;
 }
 
 static void attach_numa_node(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *dev) {
@@ -1015,26 +1142,31 @@ static int read_devfreq_info(ErlNifEnv *env, const char *dev_dir, ERL_NIF_TERM *
         if (f) {
             char avail_buf[8192];
             size_t n = fread(avail_buf, 1, sizeof(avail_buf) - 1, f);
-            int truncated = (n == sizeof(avail_buf) - 1 && fgetc(f) != EOF);
+            int io_err = ferror(f);
+            int truncated = (!io_err && n == sizeof(avail_buf) - 1 && fgetc(f) != EOF);
             fclose(f);
-            if (truncated) {
-                /* Discard any trailing partial token if the file exceeded the buffer. */
-                while (n > 0 && !isspace((unsigned char)avail_buf[n - 1])) n--;
-            }
-            avail_buf[n] = '\0';
-            const char *p = avail_buf;
-            while (*p) {
-                while (*p && isspace((unsigned char)*p)) p++;
-                if (!*p) break;
-                char *end = NULL;
-                errno = 0;
-                unsigned long long hz = strtoull(p, &end, 10);
-                if (errno == 0 && end != p && (*end == '\0' || isspace((unsigned char)*end)) &&
-                    hz >= 1000000ULL && hz <= 100000000000ULL) {
-                    if (min_hz == 0 || (uint64_t)hz < min_hz) min_hz = (uint64_t)hz;
-                    if ((uint64_t)hz > max_hz) max_hz = (uint64_t)hz;
-                    p = end;
-                } else {
+            if (!io_err) {
+                if (truncated) {
+                    /* Discard any trailing partial token if the file exceeded the buffer. */
+                    while (n > 0 && !isspace((unsigned char)avail_buf[n - 1])) n--;
+                }
+                avail_buf[n] = '\0';
+                const char *p = avail_buf;
+                while (*p) {
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (!*p) break;
+                    if (isdigit((unsigned char)*p)) {
+                        char *end = NULL;
+                        errno = 0;
+                        unsigned long long hz = strtoull(p, &end, 10);
+                        if (errno == 0 && end != p && (*end == '\0' || isspace((unsigned char)*end)) &&
+                            hz >= 1000000ULL && hz <= 100000000000ULL) {
+                            if (min_hz == 0 || (uint64_t)hz < min_hz) min_hz = (uint64_t)hz;
+                            if ((uint64_t)hz > max_hz) max_hz = (uint64_t)hz;
+                            p = end;
+                            continue;
+                        }
+                    }
                     while (*p && !isspace((unsigned char)*p)) p++;
                 }
             }
@@ -1158,8 +1290,8 @@ static void attach_pci_info(ErlNifEnv *env, const char *pci_dir, ERL_NIF_TERM *d
 
 static void attach_dev_major_minor(ErlNifEnv *env, const char *class_dev_dir, ERL_NIF_TERM *details) {
     char path[PATH_MAX];
-    char buf[64] = "";
-    if (join_path(path, sizeof(path), class_dev_dir, "/dev") && read_file_str(path, buf, sizeof(buf))) {
+    char buf[128] = "";
+    if (join_path(path, sizeof(path), class_dev_dir, "/dev") && read_file_str_ex(path, buf, sizeof(buf), 1)) {
         char *colon = strchr(buf, ':');
         if (colon && strchr(colon + 1, ':') == NULL) {
             *colon = '\0';
@@ -1231,18 +1363,17 @@ static void probe_linux_accel(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    DIR *d = open_sysfs_dir("/sys/class/accel", "accel", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir("/sys/class/accel", "accel", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
         /* Skip habanalabs control nodes (accel_controlD*) which have no parent device. */
-        if (strncmp(ent->d_name, "accel_controlD", 14) == 0) continue;
+        if (strncmp(dname, "accel_controlD", 14) == 0) continue;
         char cdir[PATH_MAX];
         char dev_link[PATH_MAX];
         char phys_dir[PATH_MAX];
-        if (!join_path(cdir, sizeof(cdir), "/sys/class/accel/", ent->d_name)) continue;
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/accel/", dname)) continue;
         if (!join_path(dev_link, sizeof(dev_link), cdir, "/device")) continue;
 
         if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
@@ -1258,7 +1389,7 @@ static void probe_linux_accel(
         ERL_NIF_TERM claimed = enif_make_list(env, 0);
 
         map_put(env, &dev, "id", make_bin(env, phys_dir));
-        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "name", make_bin(env, dname));
         map_put(env, &dev, "phase", enif_make_uint(env, 1));
         map_put(env, &dev, "state", enif_make_atom(env, "ready"));
         map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "accel"));
@@ -1267,10 +1398,10 @@ static void probe_linux_accel(
         char dev_node[320];
         char alt_node[320];
         struct stat st;
-        if (join_path(dev_node, sizeof(dev_node), "/dev/accel/", ent->d_name)) {
+        if (join_path(dev_node, sizeof(dev_node), "/dev/accel/", dname)) {
             if (lstat(dev_node, &st) == 0) {
                 attach_device_node_access(env, dev_node, &dev, warnings_list);
-            } else if (join_path(alt_node, sizeof(alt_node), "/dev/", ent->d_name) &&
+            } else if (join_path(alt_node, sizeof(alt_node), "/dev/", dname) &&
                        lstat(alt_node, &st) == 0) {
                 attach_device_node_access(env, alt_node, &dev, warnings_list);
             } else {
@@ -1313,7 +1444,7 @@ static void probe_linux_accel(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static void probe_linux_hailo(
@@ -1322,16 +1453,15 @@ static void probe_linux_hailo(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    DIR *d = open_sysfs_dir("/sys/class/hailo_chardev", "hailo_chardev", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir("/sys/class/hailo_chardev", "hailo_chardev", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
         char cdir[PATH_MAX];
         char dev_link[PATH_MAX];
         char phys_dir[PATH_MAX];
-        if (!join_path(cdir, sizeof(cdir), "/sys/class/hailo_chardev/", ent->d_name)) continue;
+        if (!join_path(cdir, sizeof(cdir), "/sys/class/hailo_chardev/", dname)) continue;
         if (!join_path(dev_link, sizeof(dev_link), cdir, "/device")) continue;
 
         if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
@@ -1346,14 +1476,14 @@ static void probe_linux_hailo(
         ERL_NIF_TERM groups = enif_make_list(env, 0);
 
         map_put(env, &dev, "id", make_bin(env, phys_dir));
-        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "name", make_bin(env, dname));
         map_put(env, &dev, "phase", enif_make_uint(env, 1));
         map_put(env, &dev, "state", enif_make_atom(env, "ready"));
         map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "hailo_chardev"));
         attach_dev_major_minor(env, cdir, &details);
 
         char dev_node[320];
-        if (join_path(dev_node, sizeof(dev_node), "/dev/", ent->d_name)) {
+        if (join_path(dev_node, sizeof(dev_node), "/dev/", dname)) {
             attach_device_node_access(env, dev_node, &dev, warnings_list);
         }
 
@@ -1384,7 +1514,7 @@ static void probe_linux_hailo(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static void probe_linux_chardev_class(
@@ -1399,18 +1529,17 @@ static void probe_linux_chardev_class(
 ) {
     char class_root[256];
     if (!join_path(class_root, sizeof(class_root), "/sys/class/", class_name)) return;
-    DIR *d = open_sysfs_dir(class_root, class_name, env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(class_root, class_name, env, warnings_list, complete, &entries)) return;
 
     size_t skip_len = skip_prefix ? strlen(skip_prefix) : 0;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (skip_len > 0 && strncmp(ent->d_name, skip_prefix, skip_len) == 0) continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (skip_len > 0 && strncmp(dname, skip_prefix, skip_len) == 0) continue;
         char cdir[PATH_MAX];
         char dev_link[PATH_MAX];
         char phys_dir[PATH_MAX];
-        if (!join_path3(cdir, sizeof(cdir), class_root, "/", ent->d_name)) continue;
+        if (!join_path3(cdir, sizeof(cdir), class_root, "/", dname)) continue;
         if (!join_path(dev_link, sizeof(dev_link), cdir, "/device")) continue;
 
         if (!resolve_sysfs_realpath_buf(dev_link, phys_dir, sizeof(phys_dir))) {
@@ -1422,14 +1551,14 @@ static void probe_linux_chardev_class(
         ERL_NIF_TERM groups = enif_make_list(env, 0);
 
         map_put(env, &dev, "id", make_bin(env, phys_dir));
-        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "name", make_bin(env, dname));
         map_put(env, &dev, "phase", enif_make_uint(env, 1));
         map_put(env, &dev, "state", enif_make_atom(env, "ready"));
         map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, class_name));
         attach_dev_major_minor(env, cdir, &details);
 
         char dev_rel[256] = "";
-        if (copy_str_bounded(dev_rel, sizeof(dev_rel), ent->d_name)) {
+        if (copy_str_bounded(dev_rel, sizeof(dev_rel), dname)) {
             if (bang_to_slash) {
                 for (char *q = dev_rel; *q; q++) {
                     if (*q == '!') *q = '/';
@@ -1464,7 +1593,7 @@ static void probe_linux_chardev_class(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static int find_drm_render_node_for_phys(const char *phys_dir, char *out_name, size_t cap) {
@@ -1495,16 +1624,15 @@ static void probe_linux_rknpu_bsp(
     int *complete
 ) {
     const char *drv_dir = "/sys/bus/platform/drivers/RKNPU";
-    DIR *d = open_sysfs_dir(drv_dir, "RKNPU", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(drv_dir, "RKNPU", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (strcmp(ent->d_name, "module") == 0) continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (strcmp(dname, "module") == 0) continue;
         char entry_path[PATH_MAX];
         char phys_dir[PATH_MAX];
-        if (!join_path3(entry_path, sizeof(entry_path), drv_dir, "/", ent->d_name)) continue;
+        if (!join_path3(entry_path, sizeof(entry_path), drv_dir, "/", dname)) continue;
         if (!is_sysfs_device_symlink(entry_path)) continue;
         if (!resolve_sysfs_realpath_buf(entry_path, phys_dir, sizeof(phys_dir))) continue;
 
@@ -1536,7 +1664,7 @@ static void probe_linux_rknpu_bsp(
             attach_device_node_access(env, "/dev/rknpu", &dev, warnings_list);
             attach_dev_major_minor(env, "/sys/class/misc/rknpu", &details);
         } else {
-            map_put(env, &dev, "name", make_bin(env, ent->d_name));
+            map_put(env, &dev, "name", make_bin(env, dname));
             map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "platform"));
             attach_device_node_access(env, "/dev/rknpu", &dev, warnings_list);
         }
@@ -1559,7 +1687,7 @@ static void probe_linux_rknpu_bsp(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static void probe_linux_armchina_aipu(
@@ -1568,16 +1696,15 @@ static void probe_linux_armchina_aipu(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    DIR *d = open_sysfs_dir("/sys/bus/platform/drivers/armchina", "armchina", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir("/sys/bus/platform/drivers/armchina", "armchina", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (strcmp(ent->d_name, "module") == 0) continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (strcmp(dname, "module") == 0) continue;
         char entry_path[PATH_MAX];
         char phys_dir[PATH_MAX];
-        if (!join_path(entry_path, sizeof(entry_path), "/sys/bus/platform/drivers/armchina/", ent->d_name)) continue;
+        if (!join_path(entry_path, sizeof(entry_path), "/sys/bus/platform/drivers/armchina/", dname)) continue;
         if (!is_sysfs_device_symlink(entry_path)) continue;
         if (!resolve_sysfs_realpath_buf(entry_path, phys_dir, sizeof(phys_dir))) continue;
 
@@ -1641,7 +1768,7 @@ static void probe_linux_armchina_aipu(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static int is_qcom_cdsp_name(const char *name) {
@@ -1659,16 +1786,15 @@ static void probe_linux_remoteproc_cdsp(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    DIR *d = open_sysfs_dir("/sys/class/remoteproc", "remoteproc", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir("/sys/class/remoteproc", "remoteproc", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
         char rdir[PATH_MAX];
         char fpath[PATH_MAX];
         char rname[64] = "";
-        if (!join_path(rdir, sizeof(rdir), "/sys/class/remoteproc/", ent->d_name)) continue;
+        if (!join_path(rdir, sizeof(rdir), "/sys/class/remoteproc/", dname)) continue;
         if (!join_path(fpath, sizeof(fpath), rdir, "/name")) continue;
         if (!read_file_str(fpath, rname, sizeof(rname))) continue;
         if (!is_qcom_cdsp_name(rname)) continue;
@@ -1742,7 +1868,7 @@ static void probe_linux_remoteproc_cdsp(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static int is_cloud_tpu_vfio_pci(uint16_t vid, uint16_t did) {
@@ -1757,16 +1883,15 @@ static void probe_linux_pci_allowlist(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    DIR *d = open_sysfs_dir("/sys/bus/pci/devices", "pci", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir("/sys/bus/pci/devices", "pci", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
         char pdir[PATH_MAX];
         char vpath[PATH_MAX];
         char dpath[PATH_MAX];
-        if (!join_path(pdir, sizeof(pdir), "/sys/bus/pci/devices/", ent->d_name)) continue;
+        if (!join_path(pdir, sizeof(pdir), "/sys/bus/pci/devices/", dname)) continue;
         if (!join_path(vpath, sizeof(vpath), pdir, "/vendor")) continue;
         if (!join_path(dpath, sizeof(dpath), pdir, "/device")) continue;
 
@@ -1792,7 +1917,7 @@ static void probe_linux_pci_allowlist(
         ERL_NIF_TERM groups = enif_make_list(env, 0);
 
         map_put(env, &dev, "id", make_bin(env, phys_dir));
-        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "name", make_bin(env, dname));
         map_put(env, &dev, "bus", enif_make_atom(env, "pci"));
         map_put(env, &dev, "phase", enif_make_uint(env, 2));
         map_put(env, &dev, "state", enif_make_atom(env, "unknown"));
@@ -1896,7 +2021,7 @@ static void probe_linux_pci_allowlist(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static void probe_linux_usb_allowlist(
@@ -1905,18 +2030,17 @@ static void probe_linux_usb_allowlist(
     ERL_NIF_TERM *warnings_list,
     int *complete
 ) {
-    DIR *d = open_sysfs_dir("/sys/bus/usb/devices", "usb", env, warnings_list, complete);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir("/sys/bus/usb/devices", "usb", env, warnings_list, complete, &entries)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (strchr(ent->d_name, ':') != NULL || strncmp(ent->d_name, "usb", 3) == 0) continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (strchr(dname, ':') != NULL || strncmp(dname, "usb", 3) == 0) continue;
 
         char udir[PATH_MAX];
         char vpath[PATH_MAX];
         char ppath[PATH_MAX];
-        if (!join_path(udir, sizeof(udir), "/sys/bus/usb/devices/", ent->d_name)) continue;
+        if (!join_path(udir, sizeof(udir), "/sys/bus/usb/devices/", dname)) continue;
         if (!join_path(vpath, sizeof(vpath), udir, "/idVendor")) continue;
         if (!join_path(ppath, sizeof(ppath), udir, "/idProduct")) continue;
 
@@ -1940,23 +2064,23 @@ static void probe_linux_usb_allowlist(
         ERL_NIF_TERM details = enif_make_new_map(env);
 
         map_put(env, &dev, "id", make_bin(env, phys_dir));
-        map_put(env, &dev, "name", make_bin(env, ent->d_name));
+        map_put(env, &dev, "name", make_bin(env, dname));
         map_put(env, &dev, "bus", enif_make_atom(env, "usb"));
         map_put(env, &dev, "phase", enif_make_uint(env, 2));
         map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "usb"));
 
-        map_put(env, &usb, "vendor_id", enif_make_uint64(env, vid));
-        map_put(env, &usb, "product_id", enif_make_uint64(env, pid));
+        map_put(env, &usb, "vendor_id", enif_make_uint64(env, vid & 0xffffu));
+        map_put(env, &usb, "product_id", enif_make_uint64(env, pid & 0xffffu));
         map_put(env, &usb, "bus_number", enif_make_uint64(env, busnum));
         map_put(env, &usb, "device_address", enif_make_uint64(env, devnum));
-        map_put(env, &usb, "port_path", make_bin(env, ent->d_name));
+        map_put(env, &usb, "port_path", make_bin(env, dname));
 
         char fpath[PATH_MAX];
         char sbuf[128] = "";
         uint64_t uv = 0;
 
         if (join_path(fpath, sizeof(fpath), phys_dir, "/bcdDevice") && read_file_u64_base(fpath, 16, &uv))
-            map_put(env, &usb, "bcd_device", enif_make_uint64(env, uv));
+            map_put(env, &usb, "bcd_device", enif_make_uint64(env, uv & 0xffffu));
 
         if (join_path(fpath, sizeof(fpath), phys_dir, "/version") && read_file_str(fpath, sbuf, sizeof(sbuf)))
             map_put(env, &usb, "version_raw", make_bin(env, sbuf));
@@ -1979,7 +2103,7 @@ static void probe_linux_usb_allowlist(
         map_put(env, &dev, "details", details);
         *devices_list = enif_make_list_cell(env, dev, *devices_list);
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 }
 
 static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
@@ -2018,9 +2142,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     if (!enif_make_reverse_list(env, devices, &ordered_devices)) {
         ordered_devices = devices;
     }
+    ERL_NIF_TERM ordered_warnings = warnings;
+    if (!enif_make_reverse_list(env, warnings, &ordered_warnings)) {
+        ordered_warnings = warnings;
+    }
 
     map_put(env, &root, "complete", enif_make_atom(env, complete ? "true" : "false"));
-    map_put(env, &root, "warnings", warnings);
+    map_put(env, &root, "warnings", ordered_warnings);
     map_put(env, &root, "raw_devices", ordered_devices);
     return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
 }

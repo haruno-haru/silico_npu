@@ -8,8 +8,13 @@
     resolve_sysfs_realpath/1,
     is_qcom_cdsp_name/1,
     is_allowlisted_pci_device/4,
-    read_pci_info/1
+    read_pci_info/1,
+    read_dev_major_minor/1,
+    format_usb_dev_node/2
 ]).
+
+-define(MAX_U32, 16#ffffffff).
+-define(MAX_U64, 16#ffffffffffffffff).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -564,7 +569,7 @@ probe_usb_allowlist() ->
                                     {ok, PhysDir} ->
                                         case {read_u64_dec(PhysDir ++ "/busnum"), read_u64_dec(PhysDir ++ "/devnum")} of
                                             {BusNum, DevNum} when is_integer(BusNum), BusNum > 0, is_integer(DevNum), DevNum > 0 ->
-                                                DevNode = lists:flatten(io_lib:format("/dev/bus/usb/~3..0B/~3..0B", [BusNum, DevNum])),
+                                                DevNode = format_usb_dev_node(BusNum, DevNum),
                                                 {DevAccess, WNew} = check_dev_node(DevNode),
                                                 Usb0 = #{
                                                     vendor_id => Vid,
@@ -599,6 +604,18 @@ probe_usb_allowlist() ->
                 end
         end
     end).
+
+-spec format_usb_dev_node(pos_integer(), pos_integer()) -> string().
+format_usb_dev_node(BusNum, DevNum) when is_integer(BusNum), BusNum > 0, is_integer(DevNum), DevNum > 0 ->
+    "/dev/bus/usb/" ++ pad_dec3(BusNum) ++ "/" ++ pad_dec3(DevNum).
+
+pad_dec3(N) ->
+    S = integer_to_list(N),
+    case length(S) of
+        1 -> "00" ++ S;
+        2 -> "0" ++ S;
+        _ -> S
+    end.
 
 %% ---------------- Strict Hardware Allowlists & Helpers ----------------
 
@@ -711,6 +728,7 @@ maybe_pci_attrs(PhysDir) ->
             {soc, undefined, read_numa_node(PhysDir)}
     end.
 
+-spec read_pci_info(string()) -> {map(), non_neg_integer() | undefined}.
 read_pci_info(PciDir) ->
     Slot =
         case read_uevent_field(PciDir, <<"PCI_SLOT_NAME=">>) of
@@ -756,11 +774,9 @@ read_iommu_groups(PhysDir) ->
         undefined ->
             [];
         Base ->
-            try list_to_integer(Base) of
-                N when N >= 0 -> [N];
-                _ -> []
-            catch
-                _:_ -> []
+            case parse_u64_dec_str(Base) of
+                N when is_integer(N) -> [N];
+                undefined -> []
             end
     end.
 
@@ -778,7 +794,7 @@ read_devfreq(PhysDir) ->
                     Bin ->
                         Vals = lists:filtermap(
                             fun(Tok) ->
-                                case safe_pos_int(Tok) of
+                                case parse_pos_u64_dec_str(Tok) of
                                     Hz when is_integer(Hz), Hz >= 1000000, Hz =< 100000000000 -> {true, Hz};
                                     _ -> false
                                 end
@@ -824,22 +840,29 @@ mhz_to_khz(Mhz) -> Mhz * 1000.
 mask_opt_int(N, Mask) when is_integer(N) -> N band Mask;
 mask_opt_int(_, _Mask) -> undefined.
 
-add_dev_major_minor(ClassDir, Details) ->
-    case read_trimmed(ClassDir ++ "/dev") of
+-spec read_dev_major_minor(string()) -> {non_neg_integer(), non_neg_integer()} | undefined.
+read_dev_major_minor(DevPath) ->
+    case read_trimmed(DevPath) of
         undefined ->
-            Details;
+            undefined;
         Bin ->
-            case binary:split(Bin, <<":">>) of
+            case binary:split(Bin, <<":">>, [global]) of
                 [MajB, MinB] ->
-                    case {safe_non_neg_int(binary_to_list(MajB)), safe_non_neg_int(binary_to_list(MinB))} of
-                        {Maj, Min} when is_integer(Maj), is_integer(Min) ->
-                            Details#{<<"linux.dev_major">> => Maj, <<"linux.dev_minor">> => Min};
-                        _ ->
-                            Details
+                    case {parse_u32_dec_str(binary_to_list(MajB)), parse_u32_dec_str(binary_to_list(MinB))} of
+                        {Maj, Min} when is_integer(Maj), is_integer(Min) -> {Maj, Min};
+                        _ -> undefined
                     end;
                 _ ->
-                    Details
+                    undefined
             end
+    end.
+
+add_dev_major_minor(ClassDir, Details) ->
+    case read_dev_major_minor(ClassDir ++ "/dev") of
+        {Maj, Min} ->
+            Details#{<<"linux.dev_major">> => Maj, <<"linux.dev_minor">> => Min};
+        undefined ->
+            Details
     end.
 
 read_dt_compatible(PhysDir) ->
@@ -879,16 +902,16 @@ read_link_basename(Path) ->
 
 list_dir_entries(Dir) ->
     case prim_file:list_dir(Dir) of
-        {ok, Entries} -> [E || E <- Entries, E =/= ".", E =/= ".."];
+        {ok, Entries} -> lists:sort([E || E <- Entries, E =/= "", hd(E) =/= $.]);
         _ -> []
     end.
 
 list_dir_fold(Dir, Label, Fun) ->
     case prim_file:list_dir(Dir) of
         {ok, Entries} ->
-            Filtered = [E || E <- Entries, E =/= ".", E =/= ".."],
-            {Devs, Warnings} = lists:foldl(Fun, {[], []}, Filtered),
-            {Devs, Warnings, true};
+            Filtered = lists:sort([E || E <- Entries, E =/= "", hd(E) =/= $.]),
+            {DevsRev, WarningsRev} = lists:foldl(Fun, {[], []}, Filtered),
+            {lists:reverse(DevsRev), lists:reverse(WarningsRev), true};
         {error, enoent} ->
             {[], [], true};
         {error, enotdir} ->
@@ -900,13 +923,36 @@ list_dir_fold(Dir, Label, Fun) ->
 read_trimmed(Path) ->
     case prim_file:read_file(Path) of
         {ok, Bin} ->
-            S = string:trim(binary_to_list(Bin), both, " \t\r\n\0"),
-            case S of
-                "" -> undefined;
-                _ -> list_to_binary(S)
+            case trim_ascii_bytes(Bin) of
+                <<>> ->
+                    undefined;
+                Trimmed ->
+                    case binary:match(Trimmed, <<0>>) of
+                        nomatch -> Trimmed;
+                        _ -> undefined
+                    end
             end;
         _ ->
             undefined
+    end.
+
+trim_ascii_bytes(Bin) ->
+    B1 = trim_ascii_leading(Bin),
+    trim_ascii_trailing(B1, byte_size(B1)).
+
+trim_ascii_leading(<<C, Rest/binary>>)
+  when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n; C =:= 0 ->
+    trim_ascii_leading(Rest);
+trim_ascii_leading(Bin) ->
+    Bin.
+
+trim_ascii_trailing(_Bin, 0) ->
+    <<>>;
+trim_ascii_trailing(Bin, Len) ->
+    C = binary:at(Bin, Len - 1),
+    case C =:= $\s orelse C =:= $\t orelse C =:= $\r orelse C =:= $\n orelse C =:= 0 of
+        true -> trim_ascii_trailing(Bin, Len - 1);
+        false -> binary:part(Bin, 0, Len)
     end.
 
 read_hex_u16(Path) ->
@@ -920,35 +966,16 @@ read_hex_u32(Path) ->
         undefined ->
             undefined;
         Bin ->
-            S0 = string:lowercase(binary_to_list(Bin)),
+            S0 = binary_to_list(Bin),
             S =
                 case S0 of
-                    "0x" ++ Rest -> Rest;
+                    [$0, C | Rest] when C =:= $x; C =:= $X -> Rest;
                     _ -> S0
                 end,
-            case S of
-                [C | _] when C =/= $+, C =/= $- ->
-                    try list_to_integer(S, 16) of
-                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
-                        _ -> undefined
-                    catch
-                        _:_ -> undefined
-                    end;
-                _ ->
-                    undefined
-            end
-    end.
-
-read_u64_dec(Path) ->
-    case read_trimmed(Path) of
-        undefined ->
-            undefined;
-        Bin ->
-            S = binary_to_list(Bin),
-            case all_digits(S) of
+            case all_hex_digits(S) of
                 true ->
-                    try list_to_integer(S) of
-                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
+                    try list_to_integer(S, 16) of
+                        N when N >= 0, N =< ?MAX_U64 -> N;
                         _ -> undefined
                     catch
                         _:_ -> undefined
@@ -958,17 +985,16 @@ read_u64_dec(Path) ->
             end
     end.
 
+read_u64_dec(Path) ->
+    case read_trimmed(Path) of
+        undefined -> undefined;
+        Bin -> parse_u64_dec_str(binary_to_list(Bin))
+    end.
+
 read_dec_int(Path) ->
     case read_trimmed(Path) of
-        undefined ->
-            undefined;
-        Bin ->
-            try list_to_integer(binary_to_list(Bin)) of
-                N when N >= -16#8000000000000000, N =< 16#7fffffffffffffff -> N;
-                _ -> undefined
-            catch
-                _:_ -> undefined
-            end
+        undefined -> undefined;
+        Bin -> parse_i64_str(binary_to_list(Bin))
     end.
 
 read_pos_dec_int(Path) ->
@@ -977,26 +1003,66 @@ read_pos_dec_int(Path) ->
         _ -> undefined
     end.
 
+parse_u64_dec_str(Str) ->
+    case all_digits(Str) of
+        true ->
+            try list_to_integer(Str) of
+                N when N >= 0, N =< ?MAX_U64 -> N;
+                _ -> undefined
+            catch
+                _:_ -> undefined
+            end;
+        false ->
+            undefined
+    end.
+
+parse_pos_u64_dec_str(Str) ->
+    case parse_u64_dec_str(Str) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> undefined
+    end.
+
+parse_u32_dec_str(Str) ->
+    case parse_u64_dec_str(Str) of
+        N when is_integer(N), N =< ?MAX_U32 -> N;
+        _ -> undefined
+    end.
+
+parse_i64_str("-" ++ Rest = Str) ->
+    case all_digits(Rest) of
+        true -> parse_i64_bounds(Str);
+        false -> undefined
+    end;
+parse_i64_str(Str) ->
+    case all_digits(Str) of
+        true -> parse_i64_bounds(Str);
+        false -> undefined
+    end.
+
+parse_i64_bounds(Str) ->
+    try list_to_integer(Str) of
+        N when N >= -16#8000000000000000, N =< 16#7fffffffffffffff -> N;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
 all_digits([_ | _] = S) ->
     lists:all(fun(C) -> C >= $0 andalso C =< $9 end, S);
 all_digits(_) ->
     false.
 
-safe_pos_int(Str) ->
-    try list_to_integer(Str) of
-        N when N > 0 -> N;
-        _ -> undefined
-    catch
-        _:_ -> undefined
-    end.
-
-safe_non_neg_int(Str) ->
-    try list_to_integer(Str) of
-        N when N >= 0 -> N;
-        _ -> undefined
-    catch
-        _:_ -> undefined
-    end.
+all_hex_digits([_ | _] = S) ->
+    lists:all(
+        fun(C) ->
+            (C >= $0 andalso C =< $9) orelse
+                (C >= $a andalso C =< $f) orelse
+                (C >= $A andalso C =< $F)
+        end,
+        S
+    );
+all_hex_digits(_) ->
+    false.
 
 maybe_put(Map, _K, undefined) -> Map;
 maybe_put(Map, K, V) -> Map#{K => V}.
