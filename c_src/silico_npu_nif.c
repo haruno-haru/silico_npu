@@ -946,6 +946,22 @@ static int is_sysfs_device_symlink(const char *path) {
     return (lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
 }
 
+static void emit_dir_warning(
+    const char *prefix,
+    const char *label,
+    ErlNifEnv *env,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    if (complete) *complete = 0;
+    if (env && warnings_list && label && label[0] != '\0') {
+        char wbuf[128];
+        if (join_path(wbuf, sizeof(wbuf), prefix, label)) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
+        }
+    }
+}
+
 static DIR *open_sysfs_dir(
     const char *path,
     const char *label,
@@ -955,11 +971,7 @@ static DIR *open_sysfs_dir(
 ) {
     DIR *d = opendir(path);
     if (!d && errno != ENOENT && errno != ENOTDIR) {
-        char wbuf[128];
-        if (join_path(wbuf, sizeof(wbuf), "sysfs_dir_unreadable:", label)) {
-            *warnings_list = enif_make_list_cell(env, make_bin(env, wbuf), *warnings_list);
-        }
-        *complete = 0;
+        emit_dir_warning("sysfs_dir_unreadable:", label, env, warnings_list, complete);
     }
     return d;
 }
@@ -970,8 +982,8 @@ typedef struct {
 } DirEntryList;
 
 static int cmp_cstr_ptr(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
+    const char *sa = *(char *const *)a;
+    const char *sb = *(char *const *)b;
     return strcmp(sa, sb);
 }
 
@@ -993,25 +1005,55 @@ static int read_sorted_sysfs_dir(
     int *complete,
     DirEntryList *out
 ) {
+    if (!out) return 0;
     out->names = NULL;
     out->count = 0;
     DIR *d = open_sysfs_dir(path, label, env, warnings_list, complete);
     if (!d) return 0;
 
     size_t cap = 0;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
+    int alloc_err = 0;
+    int read_err = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) read_err = 1;
+            break;
+        }
         if (ent->d_name[0] == '.') continue;
         size_t len = strlen(ent->d_name);
+        if (len == SIZE_MAX) {
+            alloc_err = 1;
+            break;
+        }
         char *dup = (char *)enif_alloc(len + 1);
-        if (!dup) continue;
+        if (!dup) {
+            alloc_err = 1;
+            break;
+        }
         memcpy(dup, ent->d_name, len + 1);
         if (out->count == cap) {
-            size_t new_cap = cap ? cap * 2 : 16;
+            size_t new_cap;
+            if (cap == 0) {
+                new_cap = 16;
+            } else if (cap > SIZE_MAX / 2) {
+                enif_free(dup);
+                alloc_err = 1;
+                break;
+            } else {
+                new_cap = cap * 2;
+            }
+            if (new_cap > SIZE_MAX / sizeof(char *)) {
+                enif_free(dup);
+                alloc_err = 1;
+                break;
+            }
             char **next = (char **)enif_alloc(new_cap * sizeof(char *));
             if (!next) {
                 enif_free(dup);
-                continue;
+                alloc_err = 1;
+                break;
             }
             if (out->names) {
                 memcpy(next, out->names, out->count * sizeof(char *));
@@ -1023,6 +1065,18 @@ static int read_sorted_sysfs_dir(
         out->names[out->count++] = dup;
     }
     closedir(d);
+
+    if (alloc_err || read_err) {
+        free_dir_entry_list(out);
+        emit_dir_warning(
+            alloc_err ? "sysfs_alloc_error:" : "sysfs_read_error:",
+            label,
+            env,
+            warnings_list,
+            complete
+        );
+        return 0;
+    }
     if (out->count > 1) {
         qsort(out->names, out->count, sizeof(char *), cmp_cstr_ptr);
     }
@@ -1311,35 +1365,36 @@ static void enrich_rocket_rknn_cores(
     ERL_NIF_TERM *details,
     int has_dt_compat,
     ERL_NIF_TERM *groups_list,
-    ERL_NIF_TERM *claimed_list
+    ERL_NIF_TERM *claimed_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
 ) {
     const char *drv_dir = "/sys/bus/platform/drivers/rocket";
-    DIR *d = opendir(drv_dir);
-    if (!d) return;
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(drv_dir, "rocket", env, warnings_list, complete, &entries)) return;
 
     ERL_NIF_TERM core_nodes = enif_make_list(env, 0);
     unsigned int core_cnt = 0;
     char first_compat[128] = "";
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (strcmp(ent->d_name, "module") == 0) continue;
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (strcmp(dname, "module") == 0) continue;
         char entry_path[PATH_MAX];
         char resolved[PATH_MAX];
-        if (!join_path3(entry_path, sizeof(entry_path), drv_dir, "/", ent->d_name)) continue;
+        if (!join_path3(entry_path, sizeof(entry_path), drv_dir, "/", dname)) continue;
         if (!is_sysfs_device_symlink(entry_path)) continue;
         if (!resolve_sysfs_realpath_buf(entry_path, resolved, sizeof(resolved))) continue;
 
         core_cnt++;
-        core_nodes = enif_make_list_cell(env, make_bin(env, ent->d_name), core_nodes);
+        core_nodes = enif_make_list_cell(env, make_bin(env, dname), core_nodes);
         *claimed_list = enif_make_list_cell(env, make_bin(env, resolved), *claimed_list);
         read_iommu_group_into_list(env, resolved, groups_list);
         if (!has_dt_compat && first_compat[0] == '\0') {
             read_dt_compatible(resolved, first_compat, sizeof(first_compat));
         }
     }
-    closedir(d);
+    free_dir_entry_list(&entries);
 
     if (core_cnt > 0) {
         map_put(env, dev, "driver", make_bin(env, "rocket"));
@@ -1435,7 +1490,7 @@ static void probe_linux_accel(
             read_file_str(mpath, sbuf, sizeof(sbuf))) {
             map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
             if (drv_name[0] == '\0' && strcmp(sbuf, "platform:rknn") == 0) {
-                enrich_rocket_rknn_cores(env, &dev, &details, has_dt_compat, &groups, &claimed);
+                enrich_rocket_rknn_cores(env, &dev, &details, has_dt_compat, &groups, &claimed, warnings_list, complete);
             }
         }
 
@@ -1740,23 +1795,23 @@ static void probe_linux_armchina_aipu(
             map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
         }
 
-        DIR *pd = opendir(phys_dir);
+        DirEntryList core_entries;
         unsigned int core_cnt = 0;
-        if (pd) {
-            struct dirent *cent;
-            while ((cent = readdir(pd)) != NULL) {
-                if (strncmp(cent->d_name, "CIXH4010:", 9) == 0) {
+        if (read_sorted_sysfs_dir(phys_dir, "armchina_cores", env, warnings_list, complete, &core_entries)) {
+            for (size_t j = core_entries.count; j > 0; j--) {
+                const char *cname = core_entries.names[j - 1];
+                if (strncmp(cname, "CIXH4010:", 9) == 0) {
                     char cpath[PATH_MAX];
                     char cres[PATH_MAX];
                     core_cnt++;
-                    core_nodes = enif_make_list_cell(env, make_bin(env, cent->d_name), core_nodes);
-                    if (join_path3(cpath, sizeof(cpath), phys_dir, "/", cent->d_name) &&
+                    core_nodes = enif_make_list_cell(env, make_bin(env, cname), core_nodes);
+                    if (join_path3(cpath, sizeof(cpath), phys_dir, "/", cname) &&
                         resolve_sysfs_realpath_buf(cpath, cres, sizeof(cres))) {
                         claimed = enif_make_list_cell(env, make_bin(env, cres), claimed);
                     }
                 }
             }
-            closedir(pd);
+            free_dir_entry_list(&core_entries);
         }
         if (core_cnt > 0) {
             map_put(env, &dev, "cores", enif_make_uint(env, core_cnt));

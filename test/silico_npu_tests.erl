@@ -1067,18 +1067,56 @@ pci_edge_input_parsing_test() ->
         ?assertNot(maps:is_key(revision, EdgePci)),
         ?assertEqual(undefined, EdgeNuma),
 
-        %% Strict dev major:minor grammar and UINT_MAX bounds
+        %% Exact 127-byte numeric and dev file cap parity (127 bytes accepted, 128 bytes rejected)
+        CapOkDir = filename:join(TmpRoot, "0001:06:00.0"),
+        CapOverDir = filename:join(TmpRoot, "0001:07:00.0"),
+        ok = filelib:ensure_dir(filename:join(CapOkDir, "x")),
+        ok = filelib:ensure_dir(filename:join(CapOverDir, "x")),
+        ok = file:write_file(filename:join(CapOkDir, "vendor"), <<(binary:copy(<<" ">>, 121))/binary, "0x1ac1">>),
+        ok = file:write_file(filename:join(CapOkDir, "device"), <<(binary:copy(<<"0">>, 123))/binary, "089a">>),
+        ok = file:write_file(filename:join(CapOkDir, "class"), <<(binary:copy(<<"0">>, 121))/binary, "060400">>),
+        ok = file:write_file(filename:join(CapOkDir, "current_link_width"), <<(binary:copy(<<" ">>, 125))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOkDir, "max_link_width"), <<(binary:copy(<<"0">>, 125))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOkDir, "numa_node"), <<(binary:copy(<<" ">>, 126))/binary, "0">>),
+        {CapOkPci, CapOkNuma} = silico_npu_linux_pure:read_pci_info(CapOkDir),
+        ?assertEqual(16#1ac1, maps:get(vendor_id, CapOkPci)),
+        ?assertEqual(16#089a, maps:get(device_id, CapOkPci)),
+        ?assertEqual(16#060400, maps:get(pci_class, CapOkPci)),
+        ?assertEqual(16, maps:get(current_link_width, CapOkPci)),
+        ?assertEqual(16, maps:get(max_link_width, CapOkPci)),
+        ?assertEqual(0, CapOkNuma),
+        ?assertEqual(false, silico_npu_linux_pure:is_allowlisted_pci_device(
+            maps:get(vendor_id, CapOkPci), maps:get(device_id, CapOkPci), undefined, maps:get(pci_class, CapOkPci))),
+
+        ok = file:write_file(filename:join(CapOverDir, "vendor"), <<(binary:copy(<<" ">>, 122))/binary, "0x1ac1">>),
+        ok = file:write_file(filename:join(CapOverDir, "device"), <<(binary:copy(<<"0">>, 124))/binary, "089a">>),
+        ok = file:write_file(filename:join(CapOverDir, "class"), <<(binary:copy(<<"0">>, 122))/binary, "060400">>),
+        ok = file:write_file(filename:join(CapOverDir, "current_link_width"), <<(binary:copy(<<" ">>, 126))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOverDir, "max_link_width"), <<(binary:copy(<<"0">>, 126))/binary, "16">>),
+        ok = file:write_file(filename:join(CapOverDir, "numa_node"), <<(binary:copy(<<" ">>, 127))/binary, "0">>),
+        {CapOverPci, CapOverNuma} = silico_npu_linux_pure:read_pci_info(CapOverDir),
+        ?assertNot(maps:is_key(vendor_id, CapOverPci)),
+        ?assertNot(maps:is_key(device_id, CapOverPci)),
+        ?assertNot(maps:is_key(pci_class, CapOverPci)),
+        ?assertNot(maps:is_key(current_link_width, CapOverPci)),
+        ?assertNot(maps:is_key(max_link_width, CapOverPci)),
+        ?assertEqual(undefined, CapOverNuma),
+
+        %% Strict dev major:minor grammar, 127-byte cap, and UINT_MAX bounds
         DevFile = filename:join(TmpRoot, "dev"),
         ok = file:write_file(DevFile, <<"261:0\r\n">>),
         ?assertEqual({261, 0}, silico_npu_linux_pure:read_dev_major_minor(DevFile)),
         ok = file:write_file(DevFile, <<"0:4294967295\n">>),
         ?assertEqual({0, 4294967295}, silico_npu_linux_pure:read_dev_major_minor(DevFile)),
+        ok = file:write_file(DevFile, <<(binary:copy(<<" ">>, 124))/binary, "1:2">>),
+        ?assertEqual({1, 2}, silico_npu_linux_pure:read_dev_major_minor(DevFile)),
         lists:foreach(
             fun(Bad) ->
                 ok = file:write_file(DevFile, Bad),
                 ?assertEqual(undefined, silico_npu_linux_pure:read_dev_major_minor(DevFile))
             end,
             [
+                <<(binary:copy(<<" ">>, 125))/binary, "1:2">>,
                 <<"+8:1\n">>,
                 <<"1:-0\n">>,
                 <<"4294967296:0\n">>,

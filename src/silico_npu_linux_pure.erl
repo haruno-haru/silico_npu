@@ -15,6 +15,7 @@
 
 -define(MAX_U32, 16#ffffffff).
 -define(MAX_U64, 16#ffffffffffffffff).
+-define(MAX_NUMERIC_FILE_BYTES, 127).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -247,7 +248,7 @@ find_drm_render_node_for_phys(PhysDir) ->
         end,
         list_dir_entries("/sys/class/drm")
     ),
-    case lists:sort(Matches) of
+    case Matches of
         [First | _] -> {ok, First};
         [] -> error
     end.
@@ -472,7 +473,7 @@ probe_pci_allowlist() ->
 maybe_cloud_tpu_vfio(16#1ae0, Did, <<"vfio-pci">>, Groups, PhysDir)
   when Did =:= 16#0062; Did =:= 16#0063; Did =:= 16#006f; Did =:= 16#0076 ->
     BestVdev =
-        case lists:sort([E || E <- list_dir_entries(PhysDir ++ "/vfio-dev"), hd(E) =/= $.]) of
+        case list_dir_entries(PhysDir ++ "/vfio-dev") of
             [First | _] -> First;
             [] -> undefined
         end,
@@ -782,7 +783,7 @@ read_iommu_groups(PhysDir) ->
 
 read_devfreq(PhysDir) ->
     DfRoot = PhysDir ++ "/devfreq",
-    case lists:sort(list_dir_entries(DfRoot)) of
+    case list_dir_entries(DfRoot) of
         [] ->
             #{};
         [First | _] ->
@@ -842,7 +843,7 @@ mask_opt_int(_, _Mask) -> undefined.
 
 -spec read_dev_major_minor(string()) -> {non_neg_integer(), non_neg_integer()} | undefined.
 read_dev_major_minor(DevPath) ->
-    case read_trimmed(DevPath) of
+    case read_trimmed_capped(DevPath, ?MAX_NUMERIC_FILE_BYTES) of
         undefined ->
             undefined;
         Bin ->
@@ -922,18 +923,25 @@ list_dir_fold(Dir, Label, Fun) ->
 
 read_trimmed(Path) ->
     case prim_file:read_file(Path) of
-        {ok, Bin} ->
-            case trim_ascii_bytes(Bin) of
-                <<>> ->
-                    undefined;
-                Trimmed ->
-                    case binary:match(Trimmed, <<0>>) of
-                        nomatch -> Trimmed;
-                        _ -> undefined
-                    end
-            end;
-        _ ->
-            undefined
+        {ok, Bin} -> trim_and_reject_nul(Bin);
+        _ -> undefined
+    end.
+
+read_trimmed_capped(Path, MaxBytes) ->
+    case prim_file:read_file(Path) of
+        {ok, Bin} when byte_size(Bin) =< MaxBytes -> trim_and_reject_nul(Bin);
+        _ -> undefined
+    end.
+
+trim_and_reject_nul(Bin) ->
+    case trim_ascii_bytes(Bin) of
+        <<>> ->
+            undefined;
+        Trimmed ->
+            case binary:match(Trimmed, <<0>>) of
+                nomatch -> Trimmed;
+                _ -> undefined
+            end
     end.
 
 trim_ascii_bytes(Bin) ->
@@ -962,7 +970,7 @@ read_hex_u16(Path) ->
     end.
 
 read_hex_u32(Path) ->
-    case read_trimmed(Path) of
+    case read_trimmed_capped(Path, ?MAX_NUMERIC_FILE_BYTES) of
         undefined ->
             undefined;
         Bin ->
@@ -986,13 +994,13 @@ read_hex_u32(Path) ->
     end.
 
 read_u64_dec(Path) ->
-    case read_trimmed(Path) of
+    case read_trimmed_capped(Path, ?MAX_NUMERIC_FILE_BYTES) of
         undefined -> undefined;
         Bin -> parse_u64_dec_str(binary_to_list(Bin))
     end.
 
 read_dec_int(Path) ->
-    case read_trimmed(Path) of
+    case read_trimmed_capped(Path, ?MAX_NUMERIC_FILE_BYTES) of
         undefined -> undefined;
         Bin -> parse_i64_str(binary_to_list(Bin))
     end.
