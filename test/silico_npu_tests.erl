@@ -1138,6 +1138,70 @@ pci_edge_input_parsing_test() ->
         _ = file:del_dir_r(TmpRoot)
     end.
 
+checked_sysfs_dir_listing_test() ->
+    TmpRoot = filename:join(tmp_base_dir(), "silico_npu_dir_check_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ReadableDir = filename:join(TmpRoot, "readable"),
+    RocketDir = filename:join(TmpRoot, "rocket"),
+    ArmChinaDir = filename:join(TmpRoot, "armchina_cores"),
+    MissingDir = filename:join(TmpRoot, "does_not_exist"),
+    RegFile = filename:join(TmpRoot, "not_a_dir"),
+    ok = filelib:ensure_dir(filename:join(ReadableDir, "x")),
+    ok = filelib:ensure_dir(filename:join(RocketDir, "x")),
+    ok = filelib:ensure_dir(filename:join(ArmChinaDir, "x")),
+    try
+        ok = file:write_file(filename:join(ReadableDir, "z_node"), <<>>),
+        ok = file:write_file(filename:join(ReadableDir, "a_node"), <<>>),
+        ok = file:write_file(filename:join(ReadableDir, "m_node"), <<>>),
+        ok = file:write_file(filename:join(ReadableDir, ".hidden"), <<>>),
+        ok = file:write_file(RegFile, <<"x\n">>),
+
+        %% Sorted non-dot listing, ENOENT, and ENOTDIR all leave complete = true with no warnings.
+        ?assertEqual({["a_node", "m_node", "z_node"], [], true},
+                     silico_npu_linux_pure:list_dir_entries_checked(ReadableDir, <<"rocket">>)),
+        ?assertEqual({[], [], true},
+                     silico_npu_linux_pure:list_dir_entries_checked(MissingDir, <<"rocket">>)),
+        ?assertEqual({[], [], true},
+                     silico_npu_linux_pure:list_dir_entries_checked(RegFile, <<"armchina_cores">>)),
+
+        %% Unreadable (EACCES) nested Rocket and Arm China core dirs must set complete = false
+        %% and emit sysfs_dir_unreadable:<label>, matching the C NIF helper.
+        ok = file:change_mode(RocketDir, 8#000),
+        ok = file:change_mode(ArmChinaDir, 8#000),
+        case is_effective_root() of
+            true ->
+                ok;
+            false ->
+                {[], WRocket, CRocket} = silico_npu_linux_pure:list_dir_entries_checked(RocketDir, <<"rocket">>),
+                {[], WArm, CArm} = silico_npu_linux_pure:list_dir_entries_checked(ArmChinaDir, <<"armchina_cores">>),
+                ?assertEqual([<<"sysfs_dir_unreadable:rocket">>], WRocket),
+                ?assertEqual(false, CRocket),
+                ?assertEqual([<<"sysfs_dir_unreadable:armchina_cores">>], WArm),
+                ?assertEqual(false, CArm),
+                Snap = silico_npu:normalize_raw(#{
+                    os => linux,
+                    arch => aarch64,
+                    complete => CRocket andalso CArm,
+                    warnings => WRocket ++ WArm,
+                    raw_devices => []
+                }, pure_erlang),
+                ?assertEqual(false, maps:get(complete, maps:get(probe, Snap))),
+                ?assertEqual([<<"sysfs_dir_unreadable:armchina_cores">>, <<"sysfs_dir_unreadable:rocket">>],
+                             maps:get(warnings, maps:get(probe, Snap))),
+                {ok, Caps} = silico_npu:capabilities(Snap),
+                ?assertEqual(false, maps:get(<<"npu.probe_complete">>, Caps))
+        end
+    after
+        _ = file:change_mode(RocketDir, 8#755),
+        _ = file:change_mode(ArmChinaDir, 8#755),
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
+is_effective_root() ->
+    case os:type() of
+        {unix, _} -> string:trim(os:cmd("id -u")) =:= "0";
+        _ -> false
+    end.
+
 extract_c_fn_body(Bin, StartMarker, EndMarker) ->
     {SPos, _} = binary:match(Bin, StartMarker),
     AfterStart = binary:part(Bin, SPos, byte_size(Bin) - SPos),

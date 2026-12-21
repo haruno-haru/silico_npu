@@ -10,7 +10,8 @@
     is_allowlisted_pci_device/4,
     read_pci_info/1,
     read_dev_major_minor/1,
-    format_usb_dev_node/2
+    format_usb_dev_node/2,
+    list_dir_entries_checked/2
 ]).
 
 -define(MAX_U32, 16#ffffffff).
@@ -66,15 +67,15 @@ probe_raw() ->
 %% ---------------- Phase 1: Bound NPU Devices ----------------
 
 probe_accel() ->
-    list_dir_fold("/sys/class/accel", <<"accel">>, fun(Name, {DAcc, WAcc}) ->
+    list_dir_fold_complete("/sys/class/accel", <<"accel">>, fun(Name, {DAcc, WAcc, CAcc}) ->
         case lists:prefix("accel_controlD", Name) of
             true ->
-                {DAcc, WAcc};
+                {DAcc, WAcc, CAcc};
             false ->
                 CDir = "/sys/class/accel/" ++ Name,
                 case resolve_class_phys_dir(CDir) of
                     error ->
-                        {DAcc, [<<"vanished_sysfs_device:accel">> | WAcc]};
+                        {DAcc, [<<"vanished_sysfs_device:accel">> | WAcc], CAcc};
                     {ok, PhysDir} ->
                         DevNode = resolve_accel_dev_node(Name),
                         {DevAccess, WNew} = check_dev_node(DevNode),
@@ -89,12 +90,12 @@ probe_accel() ->
                         Details0 = add_dev_major_minor(CDir, #{<<"linux.subsystem">> => <<"accel">>}),
                         Details1 = maybe_put_bin(Details0, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
                         Details2 = maybe_put_bin(Details1, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
-                        {DrvF, DrvVerF, CoresOpt, GroupsF, Claimed, DetailsF} =
+                        {DrvF, DrvVerF, CoresOpt, GroupsF, Claimed, DetailsF, WRocket, RocketComplete} =
                             case {Drv, maps:get(<<"linux.modalias">>, Details2, undefined)} of
                                 {undefined, <<"platform:rknn">>} ->
                                     enrich_rocket_rknn(Groups0, Details2);
                                 _ ->
-                                    {Drv, DrvVer, undefined, Groups0, [], Details2}
+                                    {Drv, DrvVer, undefined, Groups0, [], Details2, [], true}
                             end,
                         Dev0 = maps:merge(FreqMap, #{
                             id => list_to_binary(PhysDir),
@@ -112,17 +113,17 @@ probe_accel() ->
                         Dev4 = maybe_put(Dev3, cores, CoresOpt),
                         Dev5 = maybe_put(Dev4, pci, PciMap),
                         Dev6 = maybe_put(Dev5, numa_node, Numa),
-                        {[Dev6 | DAcc], WNew ++ WAcc}
+                        {[Dev6 | DAcc], lists:reverse(WNew ++ WRocket, WAcc), CAcc andalso RocketComplete}
                 end
         end
     end).
 
 enrich_rocket_rknn(Groups0, Details0) ->
     Dir = "/sys/bus/platform/drivers/rocket",
-    case list_dir_entries(Dir) of
-        [] ->
-            {undefined, undefined, undefined, Groups0, [], Details0};
-        Entries ->
+    case list_dir_entries_checked(Dir, <<"rocket">>) of
+        {[], Warnings, Complete} ->
+            {undefined, undefined, undefined, Groups0, [], Details0, Warnings, Complete};
+        {Entries, Warnings, Complete} ->
             CoreEntries = [
                 E || E <- Entries,
                      E =/= "module",
@@ -148,7 +149,7 @@ enrich_rocket_rknn(Groups0, Details0) ->
             ),
             case length(CoreNames) of
                 0 ->
-                    {undefined, undefined, undefined, Groups0, [], Details0};
+                    {undefined, undefined, undefined, Groups0, [], Details0, Warnings, Complete};
                 Cnt ->
                     DrvVer = read_trimmed(Dir ++ "/module/version"),
                     Details1 = Details0#{<<"linux.core_nodes">> => CoreNames},
@@ -157,7 +158,7 @@ enrich_rocket_rknn(Groups0, Details0) ->
                             true -> Details1;
                             false -> maybe_put_bin(Details1, <<"dt.compatible">>, CompatOpt)
                         end,
-                    {<<"rocket">>, DrvVer, Cnt, Groups, Claimed, Details2}
+                    {<<"rocket">>, DrvVer, Cnt, Groups, Claimed, Details2, Warnings, Complete}
             end
     end.
 
@@ -307,15 +308,15 @@ probe_rknpu_bsp() ->
 
 probe_armchina_aipu() ->
     Dir = "/sys/bus/platform/drivers/armchina",
-    list_dir_fold(Dir, <<"armchina">>, fun(Entry, {DAcc, WAcc}) ->
+    list_dir_fold_complete(Dir, <<"armchina">>, fun(Entry, {DAcc, WAcc, CAcc}) ->
         EntryPath = Dir ++ "/" ++ Entry,
         case Entry =:= "module" orelse not is_sysfs_device_symlink(EntryPath) of
             true ->
-                {DAcc, WAcc};
+                {DAcc, WAcc, CAcc};
             false ->
                 case resolve_sysfs_realpath(EntryPath) of
                     error ->
-                        {DAcc, WAcc};
+                        {DAcc, WAcc, CAcc};
                     {ok, PhysDir} ->
                         {DevAccess, WNew} = check_dev_node("/dev/aipu"),
                         {Drv, DrvVer} = read_driver_and_version(PhysDir),
@@ -324,7 +325,8 @@ probe_armchina_aipu() ->
                         Details1 = maybe_put_bin(Details0, <<"acpi.hid">>, read_trimmed(PhysDir ++ "/firmware_node/hid")),
                         Details2 = maybe_put_bin(Details1, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
                         Details3 = maybe_put_bin(Details2, <<"dt.compatible">>, read_dt_compatible(PhysDir)),
-                        CoreEntries = [E || E <- list_dir_entries(PhysDir), lists:prefix("CIXH4010:", E)],
+                        {PhysEntries, WCore, CoreComplete} = list_dir_entries_checked(PhysDir, <<"armchina_cores">>),
+                        CoreEntries = [E || E <- PhysEntries, lists:prefix("CIXH4010:", E)],
                         Claimed = lists:filtermap(
                             fun(E) ->
                                 case resolve_sysfs_realpath(PhysDir ++ "/" ++ E) of
@@ -354,7 +356,7 @@ probe_armchina_aipu() ->
                         Dev3 = maybe_put(Dev2, driver_version, DrvVer),
                         Dev4 = maybe_put(Dev3, cores, CoresOpt),
                         Dev5 = maybe_put(Dev4, numa_node, read_numa_node(PhysDir)),
-                        {[Dev5 | DAcc], WNew ++ WAcc}
+                        {[Dev5 | DAcc], lists:reverse(WNew ++ WCore, WAcc), CAcc andalso CoreComplete}
                 end
         end
     end).
@@ -907,18 +909,32 @@ list_dir_entries(Dir) ->
         _ -> []
     end.
 
-list_dir_fold(Dir, Label, Fun) ->
+-spec list_dir_entries_checked(string(), binary()) -> {[string()], [binary()], boolean()}.
+list_dir_entries_checked(Dir, Label) ->
     case prim_file:list_dir(Dir) of
         {ok, Entries} ->
-            Filtered = lists:sort([E || E <- Entries, E =/= "", hd(E) =/= $.]),
-            {DevsRev, WarningsRev} = lists:foldl(Fun, {[], []}, Filtered),
-            {lists:reverse(DevsRev), lists:reverse(WarningsRev), true};
+            {lists:sort([E || E <- Entries, E =/= "", hd(E) =/= $.]), [], true};
         {error, enoent} ->
             {[], [], true};
         {error, enotdir} ->
             {[], [], true};
         {error, _Reason} ->
             {[], [<<"sysfs_dir_unreadable:", Label/binary>>], false}
+    end.
+
+list_dir_fold(Dir, Label, Fun) ->
+    list_dir_fold_complete(Dir, Label, fun(Entry, {DAcc, WAcc, CAcc}) ->
+        {D1, W1} = Fun(Entry, {DAcc, WAcc}),
+        {D1, W1, CAcc}
+    end).
+
+list_dir_fold_complete(Dir, Label, Fun) ->
+    case list_dir_entries_checked(Dir, Label) of
+        {Entries, [], true} ->
+            {DevsRev, WarningsRev, Complete} = lists:foldl(Fun, {[], [], true}, Entries),
+            {lists:reverse(DevsRev), lists:reverse(WarningsRev), Complete};
+        {_, Warnings, Complete} ->
+            {[], Warnings, Complete}
     end.
 
 read_trimmed(Path) ->

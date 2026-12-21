@@ -1069,7 +1069,7 @@ static int read_sorted_sysfs_dir(
     if (alloc_err || read_err) {
         free_dir_entry_list(out);
         emit_dir_warning(
-            alloc_err ? "sysfs_alloc_error:" : "sysfs_read_error:",
+            alloc_err ? "sysfs_alloc_error:" : "sysfs_dir_unreadable:",
             label,
             env,
             warnings_list,
