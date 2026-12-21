@@ -54,6 +54,34 @@ defmodule Silico.NPUTest do
     assert {:error, {:invalid_method, :bogus}} = NPU.probe(method: :bogus)
   end
 
+  test "matches full normalized snapshot between :nif and :pure_erlang" do
+    if NPU.nif_loaded?() do
+      assert {:ok, %Snapshot{probe: %Probe{method: :nif}} = nif_snap} = NPU.probe(method: :nif)
+
+      assert {:ok, %Snapshot{probe: %Probe{method: :pure_erlang}} = pure_snap} =
+               NPU.probe(method: :pure_erlang)
+
+      assert nif_snap.vsn == pure_snap.vsn
+      assert nif_snap.host == pure_snap.host
+      assert nif_snap.probe.complete == pure_snap.probe.complete
+      assert nif_snap.probe.warnings == pure_snap.probe.warnings
+      assert length(nif_snap.devices) == length(pure_snap.devices)
+
+      Enum.zip(nif_snap.devices, pure_snap.devices)
+      |> Enum.each(fn {d1, d2} ->
+        assert is_integer(d1.cur_freq_khz) == is_integer(d2.cur_freq_khz)
+        assert %{d1 | cur_freq_khz: nil} == %{d2 | cur_freq_khz: nil}
+      end)
+
+      assert {:ok, nif_caps} = NPU.capabilities(nif_snap)
+      assert {:ok, pure_caps} = NPU.capabilities(pure_snap)
+      assert nif_caps == pure_caps
+    else
+      assert {:ok, %Snapshot{probe: %Probe{method: :pure_erlang}}} = NPU.probe()
+      assert {:error, :nif_not_loaded} = NPU.probe(method: :nif)
+    end
+  end
+
   test "converts normalized Erlang PCI and USB maps into typed Elixir structs" do
     raw = %{
       os: :linux,

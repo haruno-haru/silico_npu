@@ -2,7 +2,14 @@
 
 -include_lib("kernel/include/file.hrl").
 
--export([probe_raw/0, resolve_realpath/1, resolve_sysfs_realpath/1, is_qcom_cdsp_name/1]).
+-export([
+    probe_raw/0,
+    resolve_realpath/1,
+    resolve_sysfs_realpath/1,
+    is_qcom_cdsp_name/1,
+    is_allowlisted_pci_device/4,
+    read_pci_info/1
+]).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -14,29 +21,35 @@ probe_raw() ->
                 true ->
                     Host = silico_npu_normalize:detect_host(),
                     KernelRel = read_trimmed("/proc/sys/kernel/osrelease"),
-                    {Devs1, W1, C1} = probe_accel(),
-                    {Devs2, W2, C2} = probe_hailo(),
-                    {Devs2b, W2b, C2b} = probe_chardev_class("hailo1x", none, false, true),
-                    {Devs3, W3, C3} = probe_chardev_class("apex", none, false, false),
-                    {Devs3b, W3b, C3b} = probe_chardev_class("tenstorrent", none, true, false),
-                    {Devs3c, W3c, C3c} = probe_chardev_class("metis", none, false, false),
-                    {Devs3d, W3d, C3d} = probe_chardev_class("memx_pcie", none, false, false),
-                    {Devs3e, W3e, C3e} = probe_chardev_class("habanalabs", "hl_controlD", false, false),
-                    {Devs3f, W3f, C3f} = probe_rknpu_bsp(),
-                    {Devs4, W4, C4} = probe_armchina_aipu(),
-                    {Devs5, W5, C5} = probe_remoteproc_cdsp(),
-                    {Devs6, W6, C6} = probe_pci_allowlist(),
-                    {Devs7, W7, C7} = probe_usb_allowlist(),
-                    Complete = lists:all(
-                        fun(X) -> X end,
-                        [C1, C2, C2b, C3, C3b, C3c, C3d, C3e, C3f, C4, C5, C6, C7]
+                    Probes = [
+                        fun probe_accel/0,
+                        fun probe_hailo/0,
+                        fun() -> probe_chardev_class("hailo1x", none, false, true) end,
+                        fun() -> probe_chardev_class("apex", none, false, false) end,
+                        fun() -> probe_chardev_class("tenstorrent", none, true, false) end,
+                        fun() -> probe_chardev_class("metis", none, false, false) end,
+                        fun() -> probe_chardev_class("memx_pcie", none, false, false) end,
+                        fun() -> probe_chardev_class("habanalabs", "hl_controlD", false, false) end,
+                        fun probe_rknpu_bsp/0,
+                        fun probe_armchina_aipu/0,
+                        fun probe_remoteproc_cdsp/0,
+                        fun probe_pci_allowlist/0,
+                        fun probe_usb_allowlist/0
+                    ],
+                    {DevsRev, WarningsRev, Complete} = lists:foldl(
+                        fun(ProbeFun, {DAcc, WAcc, CAcc}) ->
+                            {Devs, Warns, Comp} = ProbeFun(),
+                            {[Devs | DAcc], [Warns | WAcc], CAcc andalso Comp}
+                        end,
+                        {[], [], true},
+                        Probes
                     ),
                     Base = #{
                         os => maps:get(os, Host),
                         arch => maps:get(arch, Host),
                         complete => Complete,
-                        warnings => lists:append([W1, W2, W2b, W3, W3b, W3c, W3d, W3e, W3f, W4, W5, W6, W7]),
-                        raw_devices => lists:append([Devs1, Devs2, Devs2b, Devs3, Devs3b, Devs3c, Devs3d, Devs3e, Devs3f, Devs4, Devs5, Devs6, Devs7])
+                        warnings => lists:append(lists:reverse(WarningsRev)),
+                        raw_devices => lists:append(lists:reverse(DevsRev))
                     },
                     {ok, maybe_put(Base, kernel_release, KernelRel)}
             end;
@@ -417,8 +430,7 @@ probe_pci_allowlist() ->
             {Vid, Did} when is_integer(Vid), is_integer(Did) ->
                 Sdid = read_hex_u16(PDir ++ "/subsystem_device"),
                 PClass = read_hex_u32(PDir ++ "/class"),
-                IsBridge = is_integer(PClass) andalso ((PClass bsr 16) band 16#ff) =:= 16#06,
-                case (not IsBridge) andalso is_known_npu_pci(Vid, Did, Sdid) of
+                case is_allowlisted_pci_device(Vid, Did, Sdid, PClass) of
                     false ->
                         {DAcc, WAcc};
                     true ->
@@ -542,7 +554,7 @@ probe_usb_allowlist() ->
                 UDir = "/sys/bus/usb/devices/" ++ Entry,
                 case {read_hex_u16(UDir ++ "/idVendor"), read_hex_u16(UDir ++ "/idProduct")} of
                     {Vid, Pid} when is_integer(Vid), is_integer(Pid) ->
-                        case is_known_npu_usb(Vid, Pid) of
+                        case silico_npu_ids:is_known_npu_usb(Vid, Pid) of
                             false ->
                                 {DAcc, WAcc};
                             true ->
@@ -550,7 +562,7 @@ probe_usb_allowlist() ->
                                     error ->
                                         {DAcc, WAcc};
                                     {ok, PhysDir} ->
-                                        case {read_dec_int(PhysDir ++ "/busnum"), read_dec_int(PhysDir ++ "/devnum")} of
+                                        case {read_u64_dec(PhysDir ++ "/busnum"), read_u64_dec(PhysDir ++ "/devnum")} of
                                             {BusNum, DevNum} when is_integer(BusNum), BusNum > 0, is_integer(DevNum), DevNum > 0 ->
                                                 DevNode = lists:flatten(io_lib:format("/dev/bus/usb/~3..0B/~3..0B", [BusNum, DevNum])),
                                                 {DevAccess, WNew} = check_dev_node(DevNode),
@@ -596,27 +608,17 @@ is_qcom_cdsp_name("cdsp" ++ Rest) ->
 is_qcom_cdsp_name(_) ->
     false.
 
-is_known_npu_usb(16#1a6e, 16#089a) -> true;
-is_known_npu_usb(16#18d1, 16#9302) -> true;
-is_known_npu_usb(16#03e7, 16#2150) -> true;
-is_known_npu_usb(16#03e7, 16#2485) -> true;
-is_known_npu_usb(16#03e7, 16#f63b) -> true;
-is_known_npu_usb(16#2207, 16#1808) -> true;
-is_known_npu_usb(_, _) -> false.
-
-is_known_npu_pci(16#1e60, D, _) when D =:= 16#2864; D =:= 16#45c4; D =:= 16#43a2; D =:= 16#26a2 -> true;
-is_known_npu_pci(16#1ac1, 16#089a, _) -> true;
-is_known_npu_pci(16#1ae0, 16#0027, S) when S =:= 16#004e; S =:= 16#004f -> true;
-is_known_npu_pci(16#1ae0, D, _) when D =:= 16#005e; D =:= 16#0062; D =:= 16#0063; D =:= 16#006f; D =:= 16#0076 -> true;
-is_known_npu_pci(16#8086, D, _) when D =:= 16#7d1d; D =:= 16#643e; D =:= 16#ad1d; D =:= 16#b03e; D =:= 16#fd3e; D =:= 16#d71d -> true;
-is_known_npu_pci(16#1022, D, _) when D =:= 16#1502; D =:= 16#17f0; D =:= 16#17f2; D =:= 16#17f3; D =:= 16#1b0b; D =:= 16#1b0c -> true;
-is_known_npu_pci(16#17cb, D, _) when D =:= 16#a100; D =:= 16#a080; D =:= 16#a110; D =:= 16#a111 -> true;
-is_known_npu_pci(16#1fe9, D, _) when D =:= 16#0100; D =:= 16#0101 -> true;
-is_known_npu_pci(16#1f9d, D, _) when D =:= 16#1100; D =:= 16#11aa; D =:= 16#0001 -> true;
-is_known_npu_pci(16#1da3, D, _) when D =:= 16#0001; D =:= 16#1000; D =:= 16#1010; D =:= 16#1020; D =:= 16#1060; D =:= 16#1061; D =:= 16#1062; D =:= 16#1063 -> true;
-is_known_npu_pci(16#1e52, D, _) when D =:= 16#faca; D =:= 16#401e; D =:= 16#b140 -> true;
-is_known_npu_pci(16#1d87, 16#1808, _) -> true;
-is_known_npu_pci(_, _, _) -> false.
+-spec is_allowlisted_pci_device(
+    non_neg_integer() | undefined,
+    non_neg_integer() | undefined,
+    non_neg_integer() | undefined,
+    non_neg_integer() | undefined
+) -> boolean().
+is_allowlisted_pci_device(Vid, Did, Sdid, PClass) when is_integer(Vid), is_integer(Did) ->
+    IsBridge = is_integer(PClass) andalso ((PClass bsr 16) band 16#ff) =:= 16#06,
+    (not IsBridge) andalso silico_npu_ids:is_known_npu_pci(Vid, Did, Sdid);
+is_allowlisted_pci_device(_, _, _, _) ->
+    false.
 
 resolve_accel_dev_node(Name) ->
     Primary = "/dev/accel/" ++ Name,
@@ -729,7 +731,7 @@ read_pci_info(PciDir) ->
     {Pci10, read_numa_node(PciDir)}.
 
 read_pci_link_width(Path) ->
-    case read_dec_int(Path) of
+    case read_u64_dec(Path) of
         N when is_integer(N), N >= 1, N =< 32 -> N;
         _ -> undefined
     end.
@@ -924,11 +926,35 @@ read_hex_u32(Path) ->
                     "0x" ++ Rest -> Rest;
                     _ -> S0
                 end,
-            try list_to_integer(S, 16) of
-                N when N >= 0 -> N;
-                _ -> undefined
-            catch
-                _:_ -> undefined
+            case S of
+                [C | _] when C =/= $+, C =/= $- ->
+                    try list_to_integer(S, 16) of
+                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
+                        _ -> undefined
+                    catch
+                        _:_ -> undefined
+                    end;
+                _ ->
+                    undefined
+            end
+    end.
+
+read_u64_dec(Path) ->
+    case read_trimmed(Path) of
+        undefined ->
+            undefined;
+        Bin ->
+            S = binary_to_list(Bin),
+            case all_digits(S) of
+                true ->
+                    try list_to_integer(S) of
+                        N when N >= 0, N =< 16#ffffffffffffffff -> N;
+                        _ -> undefined
+                    catch
+                        _:_ -> undefined
+                    end;
+                false ->
+                    undefined
             end
     end.
 
@@ -938,17 +964,23 @@ read_dec_int(Path) ->
             undefined;
         Bin ->
             try list_to_integer(binary_to_list(Bin)) of
-                N -> N
+                N when N >= -16#8000000000000000, N =< 16#7fffffffffffffff -> N;
+                _ -> undefined
             catch
                 _:_ -> undefined
             end
     end.
 
 read_pos_dec_int(Path) ->
-    case read_dec_int(Path) of
+    case read_u64_dec(Path) of
         N when is_integer(N), N > 0 -> N;
         _ -> undefined
     end.
+
+all_digits([_ | _] = S) ->
+    lists:all(fun(C) -> C >= $0 andalso C =< $9 end, S);
+all_digits(_) ->
+    false.
 
 safe_pos_int(Str) ->
     try list_to_integer(Str) of

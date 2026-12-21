@@ -799,6 +799,367 @@ nif_disable_precedence_test() ->
     ?assertEqual(false, silico_npu_nif:resolve_nif_disabled(#{no_nif => "0", pure_erlang => "1"}, false)),
     ?assertEqual(true, silico_npu_nif:resolve_nif_disabled(#{pure_erlang => "yes"}, true)).
 
+allowlist_source_and_normalizer_parity_test() ->
+    %% Negative controls for known non-NPU / bridge / invalid IDs
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1d87, 16#3588, 0)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1b21, 16#1182, 16#118f)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1556, 16#1111, 0)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1ae0, 16#001f, 0)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1ae0, 16#0027, 16#9999)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1ae0, 16#0027, undefined)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_pci(16#1f9d, 16#0100, 0)),
+    ?assertEqual(false, silico_npu_ids:is_known_npu_usb(16#05ac, 16#8006)),
+
+    CPath = filename:join(["c_src", "silico_npu_nif.c"]),
+    IdsPath = filename:join(["src", "silico_npu_ids.erl"]),
+    NormPath = filename:join(["src", "silico_npu_normalize.erl"]),
+    LinuxPath = filename:join(["src", "silico_npu_linux_pure.erl"]),
+    DarwinPath = filename:join(["src", "silico_npu_darwin_pure.erl"]),
+    case lists:all(fun filelib:is_regular/1, [CPath, IdsPath, NormPath, LinuxPath, DarwinPath]) of
+        false ->
+            ok;
+        true ->
+            {ok, CBin} = file:read_file(CPath),
+            {ok, IdsBin} = file:read_file(IdsPath),
+            {ok, NormBin} = file:read_file(NormPath),
+            {ok, LinuxBin} = file:read_file(LinuxPath),
+            {ok, DarwinBin} = file:read_file(DarwinPath),
+
+            %% Ensure neither pure backend keeps a local duplicate allowlist.
+            ?assertEqual(nomatch, re:run(LinuxBin, <<"^is_known_npu_(usb|pci)\\(">>, [multiline])),
+            ?assertEqual(nomatch, re:run(DarwinBin, <<"^is_known_npu_(usb|pci)\\(">>, [multiline])),
+
+            CUsb = extract_c_usb_ids(CBin),
+            ErlUsb = extract_erl_usb_ids(IdsBin),
+            NormUsb = extract_norm_usb_ids(NormBin),
+            ?assert(length(CUsb) >= 6),
+            ?assertEqual(CUsb, ErlUsb),
+            ?assertEqual(ErlUsb, NormUsb),
+
+            CPci = extract_c_pci_ids(CBin),
+            ErlPci = extract_erl_pci_ids(IdsBin),
+            ?assert(length(CPci) >= 40),
+            ?assertEqual(CPci, ErlPci),
+
+            %% Every allowlisted USB ID must be accepted by silico_npu_ids and classified by normalizer.
+            lists:foreach(
+                fun({Vid, Pid}) ->
+                    ?assertEqual(true, silico_npu_ids:is_known_npu_usb(Vid, Pid)),
+                    #{devices := [Dev]} = silico_npu:normalize_raw(#{
+                        os => linux,
+                        arch => x86_64,
+                        raw_devices => [#{id => <<"u">>, name => <<"u">>, bus => usb,
+                                          usb => #{vendor_id => Vid, product_id => Pid}}]
+                    }, pure_erlang),
+                    ?assert(is_binary(maps:get(vendor, Dev, undefined))),
+                    ?assert(is_binary(maps:get(family, Dev, undefined)))
+                end,
+                ErlUsb
+            ),
+
+            %% Every allowlisted PCI ID must be accepted by silico_npu_ids and classified by normalizer.
+            lists:foreach(
+                fun({Vid, Did, Sdid}) ->
+                    TestSdid = case Sdid of any -> 0; S -> S end,
+                    ?assertEqual(true, silico_npu_ids:is_known_npu_pci(Vid, Did, TestSdid)),
+                    PciMap0 = #{vendor_id => Vid, device_id => Did},
+                    PciMap = case Sdid of any -> PciMap0; S2 -> PciMap0#{subsystem_device_id => S2} end,
+                    #{devices := [Dev]} = silico_npu:normalize_raw(#{
+                        os => linux,
+                        arch => x86_64,
+                        raw_devices => [#{id => <<"p">>, name => <<"p">>, bus => pci, pci => PciMap}]
+                    }, pure_erlang),
+                    ?assert(is_binary(maps:get(vendor, Dev, undefined))),
+                    ?assert(is_binary(maps:get(family, Dev, undefined)))
+                end,
+                ErlPci
+            ),
+
+            %% Every explicit PCI {Vid, Did} in silico_npu_normalize:classify_by_pci must be allowlisted.
+            NormPci = extract_norm_pci_ids(NormBin),
+            ?assert(length(NormPci) >= 30),
+            lists:foreach(
+                fun({Vid, Did, Sdid}) ->
+                    ?assertEqual(true, silico_npu_ids:is_known_npu_pci(Vid, Did, Sdid))
+                end,
+                NormPci
+            )
+    end.
+
+dual_coral_pcie_switch_regression_test() ->
+    %% Sanitized RISC-V JH7110 + Dual Edge TPU (G650-06076-01) PCIe topology:
+    %% 2x PLDA root ports (1556:1111) + 1x VIA xHCI (1106:3483) + 3x ASM1182e bridges (1b21:1182)
+    %% + 2x unbound Coral Edge TPU ASICs (1ac1:089a) behind downstream switch ports.
+    Fixtures = [
+        {"0000:00:00.0", "0x1556", "0x1111", "0x0000", "0x0000", "0x060400", "0x02", "-1",
+         "/sys/devices/platform/soc/940000000.pcie/pci0000:00/0000:00:00.0"},
+        {"0000:01:00.0", "0x1106", "0x3483", "0x1106", "0x3483", "0x0c0330", "0x01", "-1",
+         "/sys/devices/platform/soc/940000000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0"},
+        {"0001:00:00.0", "0x1556", "0x1111", "0x0000", "0x0000", "0x060400", "0x02", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0"},
+        {"0001:01:00.0", "0x1b21", "0x1182", "0x1b21", "0x118f", "0x060400", "0x00", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0"},
+        {"0001:02:03.0", "0x1b21", "0x1182", "0x1b21", "0x118f", "0x060400", "0x00", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:03.0"},
+        {"0001:02:07.0", "0x1b21", "0x1182", "0x1b21", "0x118f", "0x060400", "0x00", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:07.0"},
+        {"0001:03:00.0", "0x1ac1", "0x089a", "0x1ac1", "0x089a", "0x0880ff", "0x00", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:03.0/0001:03:00.0"},
+        {"0001:04:00.0", "0x1ac1", "0x089a", "0x1ac1", "0x089a", "0x0880ff", "0x00", "-1",
+         "/sys/devices/platform/soc/9c0000000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0/0001:02:07.0/0001:04:00.0"}
+    ],
+    TmpRoot = filename:join(tmp_base_dir(), "silico_npu_dual_coral_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ok = filelib:ensure_dir(filename:join(TmpRoot, "x")),
+    try
+        RawDevices = lists:filtermap(
+            fun({Slot, Vid, Did, Svid, Sdid, PClass, Rev, Numa, PhysPath}) ->
+                Dir = filename:join(TmpRoot, Slot),
+                ok = filelib:ensure_dir(filename:join(Dir, "x")),
+                ok = file:write_file(filename:join(Dir, "vendor"), [Vid, "\n"]),
+                ok = file:write_file(filename:join(Dir, "device"), [Did, "\n"]),
+                ok = file:write_file(filename:join(Dir, "subsystem_vendor"), [Svid, "\n"]),
+                ok = file:write_file(filename:join(Dir, "subsystem_device"), [Sdid, "\n"]),
+                ok = file:write_file(filename:join(Dir, "class"), [PClass, "\n"]),
+                ok = file:write_file(filename:join(Dir, "revision"), [Rev, "\n"]),
+                ok = file:write_file(filename:join(Dir, "numa_node"), [Numa, "\n"]),
+                ok = file:write_file(filename:join(Dir, "uevent"), ["PCI_SLOT_NAME=", Slot, "\n"]),
+                ok = file:write_file(filename:join(Dir, "current_link_speed"), <<"5.0 GT/s PCIe\n">>),
+                ok = file:write_file(filename:join(Dir, "current_link_width"), <<"1\n">>),
+                ok = file:write_file(filename:join(Dir, "max_link_speed"), <<"5.0 GT/s PCIe\n">>),
+                ok = file:write_file(filename:join(Dir, "max_link_width"), <<"1\n">>),
+                {PciMap, NumaVal} = silico_npu_linux_pure:read_pci_info(Dir),
+                case silico_npu_linux_pure:is_allowlisted_pci_device(
+                    maps:get(vendor_id, PciMap, undefined),
+                    maps:get(device_id, PciMap, undefined),
+                    maps:get(subsystem_device_id, PciMap, undefined),
+                    maps:get(pci_class, PciMap, undefined)
+                ) of
+                    false ->
+                        false;
+                    true ->
+                        Dev0 = #{
+                            id => list_to_binary(PhysPath),
+                            name => list_to_binary(Slot),
+                            bus => pci,
+                            phase => 2,
+                            state => unknown,
+                            pci => PciMap,
+                            iommu_groups => [],
+                            details => #{<<"linux.subsystem">> => <<"pci">>}
+                        },
+                        Dev1 = case NumaVal of undefined -> Dev0; N -> Dev0#{numa_node => N} end,
+                        {true, Dev1}
+                end
+            end,
+            Fixtures
+        ),
+        ?assertEqual(2, length(RawDevices)),
+
+        Raw = #{
+            os => linux,
+            arch => riscv64,
+            kernel_release => <<"7.0.0">>,
+            complete => true,
+            warnings => [],
+            raw_devices => RawDevices
+        },
+        Snap = silico_npu:normalize_raw(Raw, pure_erlang),
+        Devs = maps:get(devices, Snap),
+        ?assertEqual(2, length(Devs)),
+        [Coral0, Coral1] = Devs,
+        lists:foreach(
+            fun({ExpectedSlot, Dev}) ->
+                ?assertEqual(ExpectedSlot, maps:get(name, Dev)),
+                ?assertEqual(<<"Google">>, maps:get(vendor, Dev)),
+                ?assertEqual(<<"edge-tpu">>, maps:get(family, Dev)),
+                ?assertNot(maps:is_key(model, Dev)),
+                ?assertNot(maps:is_key(driver, Dev)),
+                ?assertNot(maps:is_key(device_path, Dev)),
+                ?assertNot(maps:is_key(accessible, Dev)),
+                ?assertNot(maps:is_key(numa_node, Dev)),
+                ?assertEqual(pci, maps:get(bus, Dev)),
+                ?assertEqual(unknown, maps:get(state, Dev)),
+                Pci = maps:get(pci, Dev),
+                ?assertEqual(ExpectedSlot, maps:get(slot, Pci)),
+                ?assertEqual(16#1ac1, maps:get(vendor_id, Pci)),
+                ?assertEqual(16#089a, maps:get(device_id, Pci)),
+                ?assertEqual(16#1ac1, maps:get(subsystem_vendor_id, Pci)),
+                ?assertEqual(16#089a, maps:get(subsystem_device_id, Pci)),
+                ?assertEqual(16#0880ff, maps:get(pci_class, Pci)),
+                ?assertEqual(0, maps:get(revision, Pci)),
+                ?assertEqual(5000, maps:get(current_link_speed_mts, Pci)),
+                ?assertEqual(1, maps:get(current_link_width, Pci)),
+                ?assertEqual(5000, maps:get(max_link_speed_mts, Pci)),
+                ?assertEqual(1, maps:get(max_link_width, Pci))
+            end,
+            [{<<"0001:03:00.0">>, Coral0}, {<<"0001:04:00.0">>, Coral1}]
+        ),
+        {ok, Caps} = silico_npu:capabilities(Snap),
+        ?assertEqual(2, maps:get(<<"npu.count">>, Caps)),
+        ?assertEqual(0, maps:get(<<"npu.ready_count">>, Caps)),
+        ?assertEqual(0, maps:get(<<"npu.accessible_count">>, Caps)),
+        ?assertEqual([<<"edge-tpu">>], maps:get(<<"npu.families">>, Caps)),
+        ?assertEqual([<<"pci">>], maps:get(<<"npu.buses">>, Caps)),
+        ?assertEqual([], maps:get(<<"npu.drivers">>, Caps)),
+        ?assertEqual(true, maps:get(<<"npu.probe_complete">>, Caps))
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
+pci_edge_input_parsing_test() ->
+    TmpRoot = filename:join(tmp_base_dir(), "silico_npu_pci_edge_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    Dir = filename:join(TmpRoot, "0001:03:00.0"),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    try
+        ok = file:write_file(filename:join(Dir, "vendor"), <<"0x+1ac1\n">>),
+        ok = file:write_file(filename:join(Dir, "device"), <<"0x089axyz\n">>),
+        ok = file:write_file(filename:join(Dir, "subsystem_vendor"), <<"0x10000000000000000\n">>),
+        ok = file:write_file(filename:join(Dir, "revision"), <<"-1\n">>),
+        ok = file:write_file(filename:join(Dir, "class"), <<"0x\n">>),
+        ok = file:write_file(filename:join(Dir, "current_link_width"), <<"+1\n">>),
+        ok = file:write_file(filename:join(Dir, "max_link_width"), <<"1x\n">>),
+        ok = file:write_file(filename:join(Dir, "numa_node"), <<"0abc\n">>),
+
+        {PciMap, Numa} = silico_npu_linux_pure:read_pci_info(Dir),
+        ?assertNot(maps:is_key(vendor_id, PciMap)),
+        ?assertNot(maps:is_key(device_id, PciMap)),
+        ?assertNot(maps:is_key(subsystem_vendor_id, PciMap)),
+        ?assertNot(maps:is_key(revision, PciMap)),
+        ?assertNot(maps:is_key(pci_class, PciMap)),
+        ?assertNot(maps:is_key(current_link_width, PciMap)),
+        ?assertNot(maps:is_key(max_link_width, PciMap)),
+        ?assertEqual(undefined, Numa)
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
+extract_c_fn_body(Bin, StartMarker, EndMarker) ->
+    {SPos, _} = binary:match(Bin, StartMarker),
+    AfterStart = binary:part(Bin, SPos, byte_size(Bin) - SPos),
+    {EPos, _} = binary:match(AfterStart, EndMarker),
+    binary:part(AfterStart, 0, EPos).
+
+extract_c_usb_ids(CBin) ->
+    Body = extract_c_fn_body(CBin, <<"static int is_known_npu_usb(">>, <<"return 0;">>),
+    Clauses = binary:split(Body, <<"return 1;">>, [global]),
+    lists:usort(lists:flatmap(
+        fun(Clause) ->
+            case re:run(Clause, <<"\\bvid == 0x([0-9a-fA-F]+)u">>, [{capture, [1], list}]) of
+                {match, [VidHex]} ->
+                    Vid = list_to_integer(VidHex, 16),
+                    case re:run(Clause, <<"\\bpid == 0x([0-9a-fA-F]+)u">>, [global, {capture, [1], list}]) of
+                        {match, Pids} -> [{Vid, list_to_integer(P, 16)} || [P] <- Pids];
+                        nomatch -> []
+                    end;
+                nomatch ->
+                    []
+            end
+        end,
+        Clauses
+    )).
+
+extract_c_pci_ids(CBin) ->
+    Body = extract_c_fn_body(CBin, <<"static int is_known_npu_pci(">>, <<"return 0;">>),
+    Blocks = tl(binary:split(Body, <<"if (vid == 0x">>, [global])),
+    lists:usort(lists:flatmap(
+        fun(Block) ->
+            {match, [VidHex]} = re:run(Block, <<"^([0-9a-fA-F]+)u">>, [{capture, [1], list}]),
+            Vid = list_to_integer(VidHex, 16),
+            Rules = binary:split(Block, <<"return 1;">>, [global]),
+            lists:flatmap(
+                fun(Rule) ->
+                    case re:run(Rule, <<"\\bdid == 0x([0-9a-fA-F]+)u">>, [global, {capture, [1], list}]) of
+                        nomatch ->
+                            [];
+                        {match, Dids} ->
+                            case re:run(Rule, <<"\\bsdid == 0x([0-9a-fA-F]+)u">>, [global, {capture, [1], list}]) of
+                                {match, Sdids} ->
+                                    [{Vid, list_to_integer(D, 16), list_to_integer(S, 16)}
+                                     || [D] <- Dids, [S] <- Sdids];
+                                nomatch ->
+                                    [{Vid, list_to_integer(D, 16), any} || [D] <- Dids]
+                            end
+                    end
+                end,
+                Rules
+            )
+        end,
+        Blocks
+    )).
+
+extract_erl_usb_ids(IdsBin) ->
+    {match, Matches} = re:run(
+        IdsBin,
+        <<"^is_known_npu_usb\\(16#([0-9a-fA-F]+),\\s*16#([0-9a-fA-F]+)\\) -> true;">>,
+        [global, multiline, {capture, [1, 2], list}]
+    ),
+    lists:usort([{list_to_integer(V, 16), list_to_integer(P, 16)} || [V, P] <- Matches]).
+
+extract_erl_pci_ids(IdsBin) ->
+    Lines = binary:split(IdsBin, <<"\n">>, [global]),
+    lists:usort(lists:flatmap(
+        fun(Line) ->
+            case re:run(Line, <<"^is_known_npu_pci\\(16#([0-9a-fA-F]+),\\s*16#([0-9a-fA-F]+),\\s*S\\)\\s+when\\s+(.+)\\s+-> true;">>, [{capture, [1, 2, 3], list}]) of
+                {match, [V, D, Guard]} ->
+                    {match, Ss} = re:run(Guard, <<"S =:= 16#([0-9a-fA-F]+)">>, [global, {capture, [1], list}]),
+                    [{list_to_integer(V, 16), list_to_integer(D, 16), list_to_integer(S, 16)} || [S] <- Ss];
+                nomatch ->
+                    case re:run(Line, <<"^is_known_npu_pci\\(16#([0-9a-fA-F]+),\\s*16#([0-9a-fA-F]+),\\s*_\\)\\s+-> true;">>, [{capture, [1, 2], list}]) of
+                        {match, [V, D]} ->
+                            [{list_to_integer(V, 16), list_to_integer(D, 16), any}];
+                        nomatch ->
+                            case re:run(Line, <<"^is_known_npu_pci\\(16#([0-9a-fA-F]+),\\s*D,\\s*_\\)\\s+when\\s+(.+)\\s+-> true;">>, [{capture, [1, 2], list}]) of
+                                {match, [V, Guard]} ->
+                                    {match, Ds} = re:run(Guard, <<"D =:= 16#([0-9a-fA-F]+)">>, [global, {capture, [1], list}]),
+                                    [{list_to_integer(V, 16), list_to_integer(D, 16), any} || [D] <- Ds];
+                                nomatch ->
+                                    []
+                            end
+                    end
+            end
+        end,
+        Lines
+    )).
+
+extract_norm_usb_ids(NormBin) ->
+    {match, Matches} = re:run(
+        NormBin,
+        <<"^classify_by_usb\\(#\\{vendor_id := 16#([0-9a-fA-F]+), product_id := 16#([0-9a-fA-F]+)\\}\\)">>,
+        [global, multiline, {capture, [1, 2], list}]
+    ),
+    lists:usort([{list_to_integer(V, 16), list_to_integer(P, 16)} || [V, P] <- Matches]).
+
+extract_norm_pci_ids(NormBin) ->
+    Body = extract_c_fn_body(NormBin, <<"classify_by_pci(#{">>, <<"classify_by_driver_and_fw(">>),
+    Clauses = binary:split(Body, <<";\n">>, [global]),
+    lists:usort(lists:flatmap(
+        fun(Clause) ->
+            case re:run(Clause, <<"vendor_id := 16#([0-9a-fA-F]+), device_id := 16#([0-9a-fA-F]+), subsystem_device_id := 16#([0-9a-fA-F]+)">>, [{capture, [1, 2, 3], list}]) of
+                {match, [V, D, S]} ->
+                    [{list_to_integer(V, 16), list_to_integer(D, 16), list_to_integer(S, 16)}];
+                nomatch ->
+                    case re:run(Clause, <<"vendor_id := 16#([0-9a-fA-F]+), device_id := 16#([0-9a-fA-F]+)">>, [{capture, [1, 2], list}]) of
+                        {match, [V, D]} ->
+                            Vid = list_to_integer(V, 16),
+                            Did = list_to_integer(D, 16),
+                            case {Vid, Did} of
+                                {16#1ae0, 16#0027} -> [{Vid, Did, 16#004e}, {Vid, Did, 16#004f}];
+                                _ -> [{Vid, Did, 0}]
+                            end;
+                        nomatch ->
+                            case re:run(Clause, <<"vendor_id := 16#([0-9a-fA-F]+), device_id := D\\}\\)\n\\s+when\\s+([^\n]+)">>, [{capture, [1, 2], list}]) of
+                                {match, [V, Guard]} ->
+                                    {match, Ds} = re:run(Guard, <<"D =:= 16#([0-9a-fA-F]+)">>, [global, {capture, [1], list}]),
+                                    [{list_to_integer(V, 16), list_to_integer(D, 16), 0} || [D] <- Ds];
+                                nomatch ->
+                                    []
+                            end
+                    end
+            end
+        end,
+        Clauses
+    )).
+
 fetch_nif_helper_test() ->
     ScriptPath = filename:join(["scripts", "fetch_nif.erl"]),
     case filelib:is_regular(ScriptPath) of
