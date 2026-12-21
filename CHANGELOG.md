@@ -2,6 +2,14 @@
 
 All notable changes to `silico_npu` are documented in this file.
 
+## [0.1.2] - 2026-12-21
+
+### Changed
+- Deduplicate PCI and USB NPU vendor/device allowlists into shared `src/silico_npu_ids.erl` and replace the 13-tuple Linux probe accumulator with a clean `lists:foldl` pipeline.
+
+### Fixed
+- Harden integer, hex, USB ID masking, and device-node parsing in both the C NIF and `pure_erlang` backend, enforce deterministic sorted sysfs directory enumeration, align numeric file caps and nested sysfs error propagation/warning prefixes, and add regression coverage for dual-Coral PCIe switches (`G650-06076-01`) and allowlist source parity.
+
 ## [0.1.1] - 2026-12-16
 
 ### Added

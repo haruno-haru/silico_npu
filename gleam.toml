@@ -1,5 +1,5 @@
 name = "silico_npu"
-version = "0.1.1"
+version = "0.1.2"
 target = "erlang"
 description = "Read-only NPU accelerator discovery, bus/link geometry, permissions, and capabilities introspection for Erlang, Elixir, and Gleam."
 licences = ["Apache-2.0"]

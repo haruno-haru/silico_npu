@@ -1,6 +1,6 @@
 {application, silico_npu, [
     {description, "Read-only NPU accelerator discovery, bus/link geometry, permissions, and capabilities introspection for Erlang, Elixir, and Gleam."},
-    {vsn, "0.1.1"},
+    {vsn, "0.1.2"},
     {registered, []},
     {applications, [kernel, stdlib]},
     {env, []},
