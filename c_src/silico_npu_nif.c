@@ -1835,6 +1835,431 @@ static int is_qcom_cdsp_name(const char *name) {
     return 1;
 }
 
+static int is_nvidia_nvdla_compatible_str(const char *s) {
+    if (!s) return 0;
+    if (strncmp(s, "nvidia,", 7) != 0) return 0;
+    const char *rest = s + 7;
+    if (strcmp(rest, "nvdla") == 0) return 1;
+    size_t rlen = strlen(rest);
+    return (rlen > 6 && strcmp(rest + (rlen - 6), "-nvdla") == 0);
+}
+
+static int is_nvidia_nvdla_driver(const char *drv) {
+    if (!drv || drv[0] == '\0') return 0;
+    return (strcmp(drv, "nvdla") == 0 ||
+            strcmp(drv, "nvhost-nvdla") == 0 ||
+            strcmp(drv, "nvhost_nvdla") == 0);
+}
+
+static int is_safe_dev_token(const char *s) {
+    if (!s || s[0] == '\0') return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    size_t len = 0;
+    for (const char *p = s; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+            return 0;
+        }
+        len++;
+        if (len > 128) return 0;
+    }
+    return 1;
+}
+
+static int extract_nvdla_name_from_entry(const char *entry, char *out, size_t cap) {
+    if (!entry || !out || cap == 0) return 0;
+    out[0] = '\0';
+    char trimmed[256] = "";
+    const char *at = strchr(entry, '@');
+    size_t tlen = at ? (size_t)(at - entry) : strlen(entry);
+    if (tlen == 0 || tlen >= sizeof(trimmed)) return 0;
+    memcpy(trimmed, entry, tlen);
+    trimmed[tlen] = '\0';
+
+    const char *sep = NULL;
+    for (const char *p = trimmed; *p != '\0'; p++) {
+        if (*p == '.' || *p == ':') sep = p;
+    }
+    if (sep && sep[1] != '\0' && is_safe_dev_token(sep + 1)) {
+        return copy_str_bounded(out, cap, sep + 1);
+    }
+    if (is_safe_dev_token(trimmed)) {
+        return copy_str_bounded(out, cap, trimmed);
+    }
+    return 0;
+}
+
+static void resolve_nvdla_name(const char *phys_dir, const char *entry, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    char sbuf[256] = "";
+    if (read_uevent_field(phys_dir, "OF_NAME=", sbuf, sizeof(sbuf)) &&
+        is_safe_dev_token(sbuf) && copy_str_bounded(out, cap, sbuf)) {
+        return;
+    }
+    char npath[PATH_MAX];
+    if (join_path(npath, sizeof(npath), phys_dir, "/of_node/name") &&
+        read_file_str(npath, sbuf, sizeof(sbuf)) &&
+        is_safe_dev_token(sbuf) && copy_str_bounded(out, cap, sbuf)) {
+        return;
+    }
+    if (extract_nvdla_name_from_entry(entry, out, cap)) {
+        return;
+    }
+    copy_str_bounded(out, cap, entry);
+}
+
+static int has_accel_subdir(const char *phys_dir) {
+    char path[PATH_MAX];
+    struct stat st;
+    return (join_path(path, sizeof(path), phys_dir, "/accel") &&
+            stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static int find_nvhost_entry_in_dir(
+    const char *sub_dir,
+    char *dev_base_out,
+    size_t dev_base_cap,
+    char *class_dir_out,
+    size_t class_dir_cap
+) {
+    DIR *d = opendir(sub_dir);
+    if (!d) return 0;
+    char best[160] = "";
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (strncmp(ent->d_name, "nvhost-", 7) != 0) continue;
+        if (strncmp(ent->d_name, "nvhost-ctrl-", 12) == 0) continue;
+        if (!is_safe_dev_token(ent->d_name)) continue;
+        if (best[0] == '\0' || strcmp(ent->d_name, best) < 0) {
+            copy_str_bounded(best, sizeof(best), ent->d_name);
+        }
+    }
+    closedir(d);
+    if (best[0] == '\0') return 0;
+    if (!copy_str_bounded(dev_base_out, dev_base_cap, best)) return 0;
+    if (!join_path3(class_dir_out, class_dir_cap, sub_dir, "/", best)) {
+        dev_base_out[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
+static int find_host1x_nvdla_class_dir(
+    const char *phys_dir,
+    char *dev_base_out,
+    size_t dev_base_cap,
+    char *class_dir_out,
+    size_t class_dir_cap
+) {
+    char parent_base[256] = "";
+    const char *last_slash = strrchr(phys_dir, '/');
+    if (last_slash && last_slash > phys_dir) {
+        const char *prev_slash = last_slash - 1;
+        while (prev_slash > phys_dir && *prev_slash != '/') prev_slash--;
+        const char *pstart = (*prev_slash == '/') ? (prev_slash + 1) : prev_slash;
+        size_t plen = (size_t)(last_slash - pstart);
+        if (plen > 0 && plen < sizeof(parent_base)) {
+            memcpy(parent_base, pstart, plen);
+            parent_base[plen] = '\0';
+        }
+    }
+
+    char sub_dir[PATH_MAX];
+    if (parent_base[0] != '\0' && strstr(parent_base, "host1x") != NULL) {
+        if (join_path3(sub_dir, sizeof(sub_dir), phys_dir, "/", parent_base) &&
+            find_nvhost_entry_in_dir(sub_dir, dev_base_out, dev_base_cap, class_dir_out, class_dir_cap)) {
+            return 1;
+        }
+        if (strcmp(parent_base, "host1x") == 0) {
+            return 0;
+        }
+    }
+    if (join_path(sub_dir, sizeof(sub_dir), phys_dir, "/host1x") &&
+        find_nvhost_entry_in_dir(sub_dir, dev_base_out, dev_base_cap, class_dir_out, class_dir_cap)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int resolve_nvdla_dev_info(
+    const char *phys_dir,
+    const char *inst_name,
+    char *dev_node_out,
+    size_t dev_node_cap,
+    char *class_dir_out,
+    size_t class_dir_cap
+) {
+    if (!dev_node_out || dev_node_cap == 0 || !class_dir_out || class_dir_cap == 0) return 0;
+    dev_node_out[0] = '\0';
+    class_dir_out[0] = '\0';
+
+    char dev_base[160] = "";
+    struct stat st;
+    if (find_host1x_nvdla_class_dir(phys_dir, dev_base, sizeof(dev_base), class_dir_out, class_dir_cap)) {
+        char primary[320] = "";
+        char alt[320] = "";
+        if (!join_path(primary, sizeof(primary), "/dev/", dev_base)) {
+            class_dir_out[0] = '\0';
+            return 0;
+        }
+        if (lstat(primary, &st) == 0) {
+            return copy_str_bounded(dev_node_out, dev_node_cap, primary);
+        }
+        if (is_safe_dev_token(inst_name) &&
+            join_path(alt, sizeof(alt), "/dev/", inst_name) &&
+            strcmp(alt, primary) != 0 && lstat(alt, &st) == 0) {
+            return copy_str_bounded(dev_node_out, dev_node_cap, alt);
+        }
+        return copy_str_bounded(dev_node_out, dev_node_cap, primary);
+    }
+
+    if (!is_safe_dev_token(inst_name)) return 0;
+    char primary[320] = "";
+    char alt[320] = "";
+    if (strncmp(inst_name, "nvhost-", 7) == 0) {
+        if (!join_path(primary, sizeof(primary), "/dev/", inst_name)) return 0;
+    } else {
+        if (!join_path(primary, sizeof(primary), "/dev/nvhost-", inst_name)) return 0;
+    }
+    if (!join_path(alt, sizeof(alt), "/dev/", inst_name)) return 0;
+
+    const char *chosen = primary;
+    if (lstat(primary, &st) != 0 && strcmp(alt, primary) != 0 && lstat(alt, &st) == 0) {
+        chosen = alt;
+    }
+    if (!copy_str_bounded(dev_node_out, dev_node_cap, chosen)) return 0;
+    const char *cbase = strrchr(chosen, '/');
+    if (cbase && cbase[1] != '\0') {
+        (void)join_path(class_dir_out, class_dir_cap, "/sys/class/misc/", cbase + 1);
+    }
+    return 1;
+}
+
+static int read_uevent_matching_nvdla_compatible(const char *dev_dir, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), dev_dir, "/uevent")) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "OF_COMPATIBLE_", 14) != 0) continue;
+        const char *p = line + 14;
+        if (!isdigit((unsigned char)*p)) continue;
+        while (isdigit((unsigned char)*p)) p++;
+        if (*p != '=') continue;
+        char *val = (char *)(p + 1);
+        size_t len = strlen(val);
+        while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r')) val[--len] = '\0';
+        if (len > 0 && is_nvidia_nvdla_compatible_str(val) && copy_str_bounded(out, cap, val)) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static int read_matching_nvdla_compatible(const char *dev_dir, char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+    char path[PATH_MAX];
+    if (join_path(path, sizeof(path), dev_dir, "/of_node/compatible")) {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char raw[1024];
+            size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+            int io_err = ferror(f);
+            fclose(f);
+            if (!io_err && n > 0) {
+                raw[n] = '\0';
+                size_t pos = 0;
+                while (pos < n) {
+                    const char *entry = raw + pos;
+                    size_t elen = strlen(entry);
+                    if (elen > 0 && is_nvidia_nvdla_compatible_str(entry)) {
+                        return copy_str_bounded(buf, cap, entry);
+                    }
+                    pos += elen + 1;
+                }
+            }
+            return 0;
+        }
+    }
+    return read_uevent_matching_nvdla_compatible(dev_dir, buf, cap);
+}
+
+static void append_tegra_nvdla_device(
+    ErlNifEnv *env,
+    const char *phys_dir,
+    const char *inst_name,
+    unsigned int phase,
+    const char *state_atom,
+    const char *dev_node,
+    int warn_missing_dev_node,
+    const char *class_dir,
+    const char *matched_compat,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list
+) {
+    ERL_NIF_TERM dev = enif_make_new_map(env);
+    ERL_NIF_TERM details = enif_make_new_map(env);
+    ERL_NIF_TERM groups = enif_make_list(env, 0);
+
+    map_put(env, &dev, "id", make_bin(env, phys_dir));
+    map_put(env, &dev, "name", make_bin(env, inst_name));
+    map_put(env, &dev, "bus", enif_make_atom(env, "soc"));
+    map_put(env, &dev, "phase", enif_make_uint(env, phase));
+    map_put(env, &dev, "state", enif_make_atom(env, state_atom));
+    map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, "platform"));
+
+    if (class_dir && class_dir[0] != '\0') {
+        attach_dev_major_minor(env, class_dir, &details);
+    }
+    if (dev_node && dev_node[0] != '\0') {
+        if (warn_missing_dev_node) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        } else {
+            struct stat st;
+            if (lstat(dev_node, &st) == 0) {
+                map_put(env, &dev, "device_path", make_bin(env, dev_node));
+                int ok = (access(dev_node, R_OK | W_OK) == 0);
+                map_put(env, &dev, "accessible", enif_make_atom(env, ok ? "true" : "false"));
+            }
+        }
+    }
+
+    attach_numa_node(env, phys_dir, &dev);
+    read_driver_and_version(env, phys_dir, &dev, NULL, 0);
+    read_iommu_group_into_list(env, phys_dir, &groups);
+    read_devfreq_info(env, phys_dir, &dev);
+
+    char sbuf[256] = "";
+    char fpath[PATH_MAX];
+    if (join_path(fpath, sizeof(fpath), phys_dir, "/modalias") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+    }
+    if (matched_compat && matched_compat[0] != '\0') {
+        map_put_bin_key(env, &details, "dt.compatible", make_bin(env, matched_compat));
+    } else if (read_matching_nvdla_compatible(phys_dir, sbuf, sizeof(sbuf)) ||
+               read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)) ||
+               read_uevent_field(phys_dir, "OF_COMPATIBLE_0=", sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+    }
+    if (join_path(fpath, sizeof(fpath), phys_dir, "/power/runtime_status") &&
+        read_file_str(fpath, sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, sbuf));
+    }
+
+    map_put(env, &dev, "iommu_groups", groups);
+    map_put(env, &dev, "details", details);
+    *devices_list = enif_make_list_cell(env, dev, *devices_list);
+}
+
+static void probe_linux_tegra_nvdla(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *drv_dir = "/sys/bus/platform/drivers/nvdla";
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(drv_dir, "nvdla", env, warnings_list, complete, &entries)) return;
+
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (strcmp(dname, "module") == 0) continue;
+        char entry_path[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path3(entry_path, sizeof(entry_path), drv_dir, "/", dname)) continue;
+        if (!is_sysfs_device_symlink(entry_path)) continue;
+        if (!resolve_sysfs_realpath_buf(entry_path, phys_dir, sizeof(phys_dir))) continue;
+        if (has_accel_subdir(phys_dir)) continue;
+
+        char inst_name[256] = "";
+        char dev_node[320] = "";
+        char class_dir[PATH_MAX] = "";
+        resolve_nvdla_name(phys_dir, dname, inst_name, sizeof(inst_name));
+        (void)resolve_nvdla_dev_info(phys_dir, inst_name, dev_node, sizeof(dev_node), class_dir, sizeof(class_dir));
+
+        append_tegra_nvdla_device(
+            env, phys_dir, inst_name, 1, "ready",
+            dev_node[0] ? dev_node : NULL, 1,
+            class_dir[0] ? class_dir : NULL, NULL,
+            devices_list, warnings_list
+        );
+    }
+    free_dir_entry_list(&entries);
+}
+
+static void probe_linux_platform_nvdla(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *plat_dir = "/sys/bus/platform/devices";
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(plat_dir, "platform", env, warnings_list, complete, &entries)) return;
+
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        char pdir[PATH_MAX];
+        if (!join_path3(pdir, sizeof(pdir), plat_dir, "/", dname)) continue;
+
+        char matched_compat[256] = "";
+        int is_match = read_matching_nvdla_compatible(pdir, matched_compat, sizeof(matched_compat));
+        if (!is_match) {
+            char drv_link[PATH_MAX];
+            char drv_base[128] = "";
+            if (join_path(drv_link, sizeof(drv_link), pdir, "/driver") &&
+                read_link_basename(drv_link, drv_base, sizeof(drv_base)) &&
+                is_nvidia_nvdla_driver(drv_base)) {
+                is_match = 1;
+            }
+        }
+        if (!is_match) continue;
+
+        char phys_dir[PATH_MAX];
+        if (!resolve_sysfs_realpath_buf(pdir, phys_dir, sizeof(phys_dir))) continue;
+
+        char inst_name[256] = "";
+        resolve_nvdla_name(phys_dir, dname, inst_name, sizeof(inst_name));
+
+        char drv_link[PATH_MAX];
+        char drv_base[128] = "";
+        int has_driver = (join_path(drv_link, sizeof(drv_link), phys_dir, "/driver") &&
+                          read_link_basename(drv_link, drv_base, sizeof(drv_base)));
+
+        const char *state_atom = "unknown";
+        char dev_node[320] = "";
+        char class_dir[PATH_MAX] = "";
+        int attach_dev = 0;
+        if (has_driver && !has_accel_subdir(phys_dir)) {
+            struct stat st;
+            if (resolve_nvdla_dev_info(phys_dir, inst_name, dev_node, sizeof(dev_node), class_dir, sizeof(class_dir)) &&
+                lstat(dev_node, &st) == 0) {
+                state_atom = "ready";
+                attach_dev = 1;
+            }
+        }
+
+        append_tegra_nvdla_device(
+            env, phys_dir, inst_name, 2, state_atom,
+            attach_dev ? dev_node : NULL, 0,
+            (attach_dev && class_dir[0]) ? class_dir : NULL,
+            matched_compat[0] ? matched_compat : NULL,
+            devices_list, warnings_list
+        );
+    }
+    free_dir_entry_list(&entries);
+}
+
 static void probe_linux_remoteproc_cdsp(
     ErlNifEnv *env,
     ERL_NIF_TERM *devices_list,
@@ -2187,9 +2612,11 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     probe_linux_chardev_class(env, "habanalabs", "hl_controlD", 0, 0, &devices, &warnings, &complete);
     probe_linux_rknpu_bsp(env, &devices, &warnings, &complete);
     probe_linux_armchina_aipu(env, &devices, &warnings, &complete);
+    probe_linux_tegra_nvdla(env, &devices, &warnings, &complete);
     probe_linux_remoteproc_cdsp(env, &devices, &warnings, &complete);
 
-    /* Phase 2: Explicit-allowlist PCI and USB discovery (deduped in Erlang normalizer) */
+    /* Phase 2: Explicit-allowlist platform, PCI, and USB discovery (deduped in Erlang normalizer) */
+    probe_linux_platform_nvdla(env, &devices, &warnings, &complete);
     probe_linux_pci_allowlist(env, &devices, &warnings, &complete);
     probe_linux_usb_allowlist(env, &devices, &warnings, &complete);
 

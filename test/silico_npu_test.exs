@@ -149,4 +149,124 @@ defmodule Silico.NPUTest do
     assert coral.state == :needs_firmware
     assert usb.speed_bps == 480_000_000
   end
+
+  test "normalizes Tegra NVDLA devices across generations into typed structs with dedup" do
+    raw = %{
+      os: :linux,
+      arch: :aarch64,
+      kernel_release: "5.15.0",
+      complete: true,
+      warnings: [],
+      raw_devices: [
+        %{
+          id: "/sys/devices/platform/13e10000.host1x/15880000.nvdla0",
+          name: "nvdla0",
+          bus: :soc,
+          phase: 1,
+          driver: "nvdla",
+          state: :ready,
+          device_path: "/dev/nvhost-nvdla0",
+          accessible: true,
+          iommu_groups: [28],
+          details: %{
+            "linux.subsystem" => "platform",
+            "dt.compatible" => "nvidia,tegra194-nvdla",
+            "linux.dev_major" => 506,
+            "linux.dev_minor" => 53,
+            "linux.power_runtime_status" => "suspended"
+          }
+        },
+        %{
+          id: "/sys/devices/platform/13e10000.host1x/158c0000.nvdla1",
+          name: "nvdla1",
+          bus: :soc,
+          phase: 1,
+          driver: "nvdla",
+          state: :ready,
+          device_path: "/dev/nvhost-nvdla1",
+          accessible: true,
+          iommu_groups: [29],
+          details: %{
+            "linux.subsystem" => "platform",
+            "dt.compatible" => "nvidia,tegra194-nvdla",
+            "linux.dev_major" => 506,
+            "linux.dev_minor" => 57,
+            "linux.power_runtime_status" => "suspended"
+          }
+        },
+        # Phase 2 platform scan duplicate for nvdla0 must deduplicate cleanly
+        %{
+          id: "/sys/devices/platform/13e10000.host1x/15880000.nvdla0",
+          name: "nvdla0",
+          bus: :soc,
+          phase: 2,
+          driver: "nvdla",
+          state: :unknown,
+          details: %{
+            "linux.subsystem" => "platform",
+            "dt.compatible" => "nvidia,tegra194-nvdla"
+          }
+        },
+        # Unbound Tegra234 NVDLA discovered via DeviceTree allowlist
+        %{
+          id: "/sys/devices/platform/host1x/15880000.nvdla0",
+          name: "nvdla0",
+          bus: :soc,
+          phase: 2,
+          state: :unknown,
+          details: %{
+            "linux.subsystem" => "platform",
+            "dt.compatible" => "nvidia,tegra234-nvdla"
+          }
+        }
+      ]
+    }
+
+    snap = :silico_npu.normalize_raw(raw, :nif) |> NPU.from_erlang()
+
+    assert [
+             %Device{name: "nvdla0", device_path: "/dev/nvhost-nvdla0"} = dla0,
+             %Device{name: "nvdla1", device_path: "/dev/nvhost-nvdla1"} = dla1,
+             %Device{name: "nvdla0", device_path: nil} = t234_unbound
+           ] = snap.devices
+
+    assert dla0.vendor == "NVIDIA"
+    assert dla0.family == "nvdla"
+    assert dla0.bus == :soc
+    assert dla0.driver == "nvdla"
+    assert dla0.state == :ready
+    assert dla0.accessible == true
+    assert dla0.iommu_groups == [28]
+    assert dla0.details["dt.compatible"] == "nvidia,tegra194-nvdla"
+
+    assert dla1.vendor == "NVIDIA"
+    assert dla1.family == "nvdla"
+    assert dla1.state == :ready
+    assert dla1.accessible == true
+    assert dla1.iommu_groups == [29]
+
+    assert t234_unbound.vendor == "NVIDIA"
+    assert t234_unbound.family == "nvdla"
+    assert t234_unbound.bus == :soc
+    assert t234_unbound.driver == nil
+    assert t234_unbound.state == :unknown
+    assert t234_unbound.accessible == nil
+    assert t234_unbound.details["dt.compatible"] == "nvidia,tegra234-nvdla"
+
+    assert {:ok, caps} = NPU.capabilities(snap)
+    assert caps["npu.count"] == 3
+    assert caps["npu.ready_count"] == 2
+    assert caps["npu.accessible_count"] == 2
+    assert caps["npu.families"] == ["nvdla"]
+    assert caps["npu.buses"] == ["soc"]
+    assert caps["npu.drivers"] == ["nvdla"]
+
+    assert {:ok, summary} = NPU.format_devices(snap)
+
+    assert summary =~
+             "nvdla0  NVIDIA / nvdla  bus=soc  state=ready  dev=/dev/nvhost-nvdla0 (rw)  driver=nvdla"
+
+    assert summary =~
+             "nvdla1  NVIDIA / nvdla  bus=soc  state=ready  dev=/dev/nvhost-nvdla1 (rw)  driver=nvdla"
+  end
 end

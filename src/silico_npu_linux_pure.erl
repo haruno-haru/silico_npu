@@ -8,6 +8,12 @@
     resolve_sysfs_realpath/1,
     is_qcom_cdsp_name/1,
     is_allowlisted_pci_device/4,
+    is_safe_dev_token/1,
+    extract_nvdla_name_from_entry/1,
+    resolve_nvdla_name/2,
+    read_matching_nvdla_compatible/1,
+    probe_tegra_nvdla_dir/3,
+    probe_platform_nvdla_dir/3,
     read_pci_info/1,
     read_dev_major_minor/1,
     format_usb_dev_node/2,
@@ -39,7 +45,9 @@ probe_raw() ->
                         fun() -> probe_chardev_class("habanalabs", "hl_controlD", false, false) end,
                         fun probe_rknpu_bsp/0,
                         fun probe_armchina_aipu/0,
+                        fun probe_tegra_nvdla/0,
                         fun probe_remoteproc_cdsp/0,
+                        fun probe_platform_nvdla/0,
                         fun probe_pci_allowlist/0,
                         fun probe_usb_allowlist/0
                     ],
@@ -361,6 +369,47 @@ probe_armchina_aipu() ->
         end
     end).
 
+probe_tegra_nvdla() ->
+    probe_tegra_nvdla_dir("/sys/bus/platform/drivers/nvdla", "/dev", fun resolve_sysfs_realpath/1).
+
+-spec probe_tegra_nvdla_dir(string(), string(), fun((string()) -> {ok, string()} | error)) ->
+    {[map()], [binary()], boolean()}.
+probe_tegra_nvdla_dir(Dir, DevRoot, ResolvePathFun) ->
+    list_dir_fold(Dir, <<"nvdla">>, fun(Entry, {DAcc, WAcc}) ->
+        EntryPath = Dir ++ "/" ++ Entry,
+        case Entry =:= "module" orelse not is_sysfs_device_symlink(EntryPath) of
+            true ->
+                {DAcc, WAcc};
+            false ->
+                case ResolvePathFun(EntryPath) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        case has_accel_subdir(PhysDir) of
+                            true ->
+                                {DAcc, WAcc};
+                            false ->
+                                InstName = resolve_nvdla_name(PhysDir, Entry),
+                                {DevNodeOpt, ClassDirOpt} = resolve_nvdla_dev_info(PhysDir, InstName, DevRoot),
+                                {DevAccess, WNew} =
+                                    case DevNodeOpt of
+                                        undefined -> {#{}, []};
+                                        DevNode -> check_dev_node(DevNode)
+                                    end,
+                                Details0 =
+                                    case ClassDirOpt of
+                                        undefined -> #{<<"linux.subsystem">> => <<"platform">>};
+                                        ClassDir -> add_dev_major_minor(ClassDir, #{<<"linux.subsystem">> => <<"platform">>})
+                                    end,
+                                Dev = build_tegra_nvdla_device(
+                                    PhysDir, InstName, 1, ready, DevAccess, Details0, undefined
+                                ),
+                                {[Dev | DAcc], WNew ++ WAcc}
+                        end
+                end
+        end
+    end).
+
 probe_remoteproc_cdsp() ->
     list_dir_fold("/sys/class/remoteproc", <<"remoteproc">>, fun(Entry, {DAcc, WAcc}) ->
         RDir = "/sys/class/remoteproc/" ++ Entry,
@@ -429,7 +478,115 @@ probe_remoteproc_cdsp() ->
         end
     end).
 
-%% ---------------- Phase 2: Explicit-Allowlist PCI & USB ----------------
+%% ---------------- Phase 2: Explicit-Allowlist Platform, PCI & USB ----------------
+
+probe_platform_nvdla() ->
+    probe_platform_nvdla_dir("/sys/bus/platform/devices", "/dev", fun resolve_sysfs_realpath/1).
+
+-spec probe_platform_nvdla_dir(string(), string(), fun((string()) -> {ok, string()} | error)) ->
+    {[map()], [binary()], boolean()}.
+probe_platform_nvdla_dir(Dir, DevRoot, ResolvePathFun) ->
+    list_dir_fold(Dir, <<"platform">>, fun(Entry, {DAcc, WAcc}) ->
+        PDir = Dir ++ "/" ++ Entry,
+        MatchedCompat = read_matching_nvdla_compatible(PDir),
+        IsMatch =
+            case MatchedCompat of
+                undefined ->
+                    case read_link_basename(PDir ++ "/driver") of
+                        undefined -> false;
+                        DrvStr -> silico_npu_ids:is_nvidia_nvdla_driver(list_to_binary(DrvStr))
+                    end;
+                _ ->
+                    true
+            end,
+        case IsMatch of
+            false ->
+                {DAcc, WAcc};
+            true ->
+                case ResolvePathFun(PDir) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        InstName = resolve_nvdla_name(PhysDir, Entry),
+                        {Drv, _DrvVer} = read_driver_and_version(PhysDir),
+                        {State, DevAccess, Details0} =
+                            case Drv =/= undefined andalso not has_accel_subdir(PhysDir) of
+                                true ->
+                                    case resolve_nvdla_dev_info(PhysDir, InstName, DevRoot) of
+                                        {DevNode, ClassDirOpt} when is_list(DevNode) ->
+                                            case file:read_link_info(DevNode, [raw]) of
+                                                {ok, _} ->
+                                                    D0 =
+                                                        case ClassDirOpt of
+                                                            undefined ->
+                                                                #{<<"linux.subsystem">> => <<"platform">>};
+                                                            ClassDir ->
+                                                                add_dev_major_minor(
+                                                                    ClassDir,
+                                                                    #{<<"linux.subsystem">> => <<"platform">>}
+                                                                )
+                                                        end,
+                                                    {ready,
+                                                     #{
+                                                         device_path => list_to_binary(DevNode),
+                                                         accessible => is_dev_rw(DevNode)
+                                                     },
+                                                     D0};
+                                                {error, _} ->
+                                                    {unknown, #{}, #{<<"linux.subsystem">> => <<"platform">>}}
+                                            end;
+                                        _ ->
+                                            {unknown, #{}, #{<<"linux.subsystem">> => <<"platform">>}}
+                                    end;
+                                false ->
+                                    {unknown, #{}, #{<<"linux.subsystem">> => <<"platform">>}}
+                            end,
+                        Dev = build_tegra_nvdla_device(
+                            PhysDir, InstName, 2, State, DevAccess, Details0, MatchedCompat
+                        ),
+                        {[Dev | DAcc], WAcc}
+                end
+        end
+    end).
+
+build_tegra_nvdla_device(PhysDir, InstName, Phase, State, DevAccess, Details0, MatchedCompat) ->
+    {Drv, DrvVer} = read_driver_and_version(PhysDir),
+    DfMap = read_devfreq(PhysDir),
+    DtCompat =
+        case MatchedCompat of
+            undefined ->
+                case read_matching_nvdla_compatible(PhysDir) of
+                    undefined ->
+                        case read_dt_compatible(PhysDir) of
+                            undefined -> read_uevent_field(PhysDir, <<"OF_COMPATIBLE_0=">>);
+                            C -> C
+                        end;
+                    M ->
+                        M
+                end;
+            M ->
+                M
+        end,
+    Details1 = maybe_put_bin(Details0, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+    Details2 = maybe_put_bin(Details1, <<"dt.compatible">>, DtCompat),
+    Details3 = maybe_put_bin(
+        Details2,
+        <<"linux.power_runtime_status">>,
+        read_trimmed(PhysDir ++ "/power/runtime_status")
+    ),
+    Dev0 = maps:merge(DfMap, #{
+        id => list_to_binary(PhysDir),
+        name => list_to_binary(InstName),
+        bus => soc,
+        phase => Phase,
+        state => State,
+        iommu_groups => read_iommu_groups(PhysDir),
+        details => Details3
+    }),
+    Dev1 = maps:merge(Dev0, DevAccess),
+    Dev2 = maybe_put(Dev1, driver, Drv),
+    Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+    maybe_put(Dev3, numa_node, read_numa_node(PhysDir)).
 
 probe_pci_allowlist() ->
     list_dir_fold("/sys/bus/pci/devices", <<"pci">>, fun(Slot, {DAcc, WAcc}) ->
@@ -639,6 +796,224 @@ is_allowlisted_pci_device(Vid, Did, Sdid, PClass) when is_integer(Vid), is_integ
     (not IsBridge) andalso silico_npu_ids:is_known_npu_pci(Vid, Did, Sdid);
 is_allowlisted_pci_device(_, _, _, _) ->
     false.
+
+-spec is_safe_dev_token(string() | binary() | term()) -> boolean().
+is_safe_dev_token(Bin) when is_binary(Bin) ->
+    is_safe_dev_token(binary_to_list(Bin));
+is_safe_dev_token("") ->
+    false;
+is_safe_dev_token(".") ->
+    false;
+is_safe_dev_token("..") ->
+    false;
+is_safe_dev_token(Str) when is_list(Str) ->
+    length(Str) =< 128 andalso
+        lists:all(
+            fun(C) ->
+                (C >= $a andalso C =< $z) orelse
+                    (C >= $A andalso C =< $Z) orelse
+                    (C >= $0 andalso C =< $9) orelse
+                    C =:= $. orelse C =:= $_ orelse C =:= $-
+            end,
+            Str
+        );
+is_safe_dev_token(_) ->
+    false.
+
+-spec extract_nvdla_name_from_entry(string()) -> string() | undefined.
+extract_nvdla_name_from_entry(Entry) when is_list(Entry) ->
+    Trimmed =
+        case string:split(Entry, "@") of
+            [Before, _] -> Before;
+            [Only] -> Only
+        end,
+    case after_last_sep(Trimmed, none) of
+        S when is_list(S), S =/= "" ->
+            case is_safe_dev_token(S) of
+                true -> S;
+                false ->
+                    case is_safe_dev_token(Trimmed) of
+                        true -> Trimmed;
+                        false -> undefined
+                    end
+            end;
+        _ ->
+            case is_safe_dev_token(Trimmed) of
+                true -> Trimmed;
+                false -> undefined
+            end
+    end.
+
+after_last_sep([], Acc) ->
+    Acc;
+after_last_sep([C | Rest], _Acc) when C =:= $.; C =:= $: ->
+    after_last_sep(Rest, Rest);
+after_last_sep([_ | Rest], Acc) ->
+    after_last_sep(Rest, Acc).
+
+-spec resolve_nvdla_name(string(), string()) -> string().
+resolve_nvdla_name(PhysDir, Entry) ->
+    case read_uevent_field(PhysDir, <<"OF_NAME=">>) of
+        OfBin when is_binary(OfBin) ->
+            OfStr = binary_to_list(OfBin),
+            case is_safe_dev_token(OfStr) of
+                true -> OfStr;
+                false -> resolve_nvdla_name_fallback(PhysDir, Entry)
+            end;
+        undefined ->
+            resolve_nvdla_name_fallback(PhysDir, Entry)
+    end.
+
+resolve_nvdla_name_fallback(PhysDir, Entry) ->
+    case read_trimmed(PhysDir ++ "/of_node/name") of
+        NodeBin when is_binary(NodeBin) ->
+            NodeStr = binary_to_list(NodeBin),
+            case is_safe_dev_token(NodeStr) of
+                true -> NodeStr;
+                false -> resolve_nvdla_name_from_entry(Entry)
+            end;
+        undefined ->
+            resolve_nvdla_name_from_entry(Entry)
+    end.
+
+resolve_nvdla_name_from_entry(Entry) ->
+    case extract_nvdla_name_from_entry(Entry) of
+        undefined -> Entry;
+        Name -> Name
+    end.
+
+has_accel_subdir(PhysDir) ->
+    filelib:is_dir(PhysDir ++ "/accel").
+
+find_host1x_nvdla_class_dir(PhysDir) ->
+    ParentBase = filename:basename(filename:dirname(PhysDir)),
+    CandDirs =
+        case string:find(ParentBase, "host1x") =/= nomatch of
+            true ->
+                case ParentBase of
+                    "host1x" -> [PhysDir ++ "/host1x"];
+                    _ -> [PhysDir ++ "/" ++ ParentBase, PhysDir ++ "/host1x"]
+                end;
+            false ->
+                [PhysDir ++ "/host1x"]
+        end,
+    find_first_nvhost_class_dir(CandDirs).
+
+find_first_nvhost_class_dir([]) ->
+    none;
+find_first_nvhost_class_dir([SubDir | Rest]) ->
+    Matches = [
+        E || E <- list_dir_entries(SubDir),
+             lists:prefix("nvhost-", E),
+             not lists:prefix("nvhost-ctrl-", E),
+             is_safe_dev_token(E)
+    ],
+    case Matches of
+        [DevBase | _] -> {ok, DevBase, SubDir ++ "/" ++ DevBase};
+        [] -> find_first_nvhost_class_dir(Rest)
+    end.
+
+resolve_nvdla_dev_info(PhysDir, InstName, DevRoot) ->
+    case find_host1x_nvdla_class_dir(PhysDir) of
+        {ok, DevBase, ClassDir} ->
+            Primary = DevRoot ++ "/" ++ DevBase,
+            case file:read_link_info(Primary, [raw]) of
+                {ok, _} ->
+                    {Primary, ClassDir};
+                {error, _} ->
+                    case is_safe_dev_token(InstName) of
+                        true ->
+                            Alt = DevRoot ++ "/" ++ InstName,
+                            case Alt =/= Primary andalso element(1, file:read_link_info(Alt, [raw])) =:= ok of
+                                true -> {Alt, ClassDir};
+                                false -> {Primary, ClassDir}
+                            end;
+                        false ->
+                            {Primary, ClassDir}
+                    end
+            end;
+        none ->
+            case is_safe_dev_token(InstName) of
+                false ->
+                    {undefined, undefined};
+                true ->
+                    DevBase =
+                        case lists:prefix("nvhost-", InstName) of
+                            true -> InstName;
+                            false -> "nvhost-" ++ InstName
+                        end,
+                    Primary = DevRoot ++ "/" ++ DevBase,
+                    Alt = DevRoot ++ "/" ++ InstName,
+                    Chosen =
+                        case file:read_link_info(Primary, [raw]) of
+                            {ok, _} ->
+                                Primary;
+                            {error, _} ->
+                                case Alt =/= Primary andalso element(1, file:read_link_info(Alt, [raw])) =:= ok of
+                                    true -> Alt;
+                                    false -> Primary
+                                end
+                        end,
+                    {Chosen, "/sys/class/misc/" ++ filename:basename(Chosen)}
+            end
+    end.
+
+-spec read_matching_nvdla_compatible(string()) -> binary() | undefined.
+read_matching_nvdla_compatible(DevDir) ->
+    case prim_file:read_file(DevDir ++ "/of_node/compatible") of
+        {ok, Bin} when byte_size(Bin) > 0 ->
+            Parts = binary:split(Bin, <<0>>, [global]),
+            find_first_nvdla_compatible(Parts);
+        {ok, <<>>} ->
+            undefined;
+        {error, _} ->
+            read_uevent_matching_nvdla_compatible(DevDir)
+    end.
+
+find_first_nvdla_compatible([]) ->
+    undefined;
+find_first_nvdla_compatible([<<>> | Rest]) ->
+    find_first_nvdla_compatible(Rest);
+find_first_nvdla_compatible([Entry | Rest]) ->
+    case silico_npu_ids:is_nvidia_nvdla_compatible(Entry) of
+        true -> Entry;
+        false -> find_first_nvdla_compatible(Rest)
+    end.
+
+read_uevent_matching_nvdla_compatible(Dir) ->
+    case prim_file:read_file(Dir ++ "/uevent") of
+        {ok, Bin} ->
+            Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+            find_matching_of_compatible_line(Lines);
+        _ ->
+            undefined
+    end.
+
+find_matching_of_compatible_line([]) ->
+    undefined;
+find_matching_of_compatible_line([<<"OF_COMPATIBLE_", Rest/binary>> | Tail]) ->
+    case parse_of_compat_val(Rest) of
+        {ok, Val} ->
+            case silico_npu_ids:is_nvidia_nvdla_compatible(Val) of
+                true -> Val;
+                false -> find_matching_of_compatible_line(Tail)
+            end;
+        error ->
+            find_matching_of_compatible_line(Tail)
+    end;
+find_matching_of_compatible_line([_ | Tail]) ->
+    find_matching_of_compatible_line(Tail).
+
+parse_of_compat_val(Bin) ->
+    case binary:split(Bin, <<"=">>) of
+        [Idx, Val] when byte_size(Idx) > 0, byte_size(Val) > 0 ->
+            case all_digits(binary_to_list(Idx)) of
+                true -> {ok, Val};
+                false -> error
+            end;
+        _ ->
+            error
+    end.
 
 resolve_accel_dev_node(Name) ->
     Primary = "/dev/accel/" ++ Name,

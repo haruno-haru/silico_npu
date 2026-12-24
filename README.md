@@ -130,7 +130,7 @@ pub fn inspect() {
 
 - **Multi-NPU discovery (`devices`)**: enumerates zero, one, or multiple heterogeneous NPUs on a single host, sorted deterministically by canonical physical device path (`id`).
 - **Orthogonal identity (`vendor`, `family`, `architecture`, `model`)**:
-  - `family` is a normalized slug derived from OS drivers, DeviceTree/ACPI IDs, IOKit classes, or exact PCI/USB IDs (for example `"ane"`, `"rknpu"`, `"zhouyi"`, `"hexagon"`, `"hailo-8"`, `"edge-tpu"`, `"cloud-tpu"`, `"intel-npu"`, `"amd-xdna"`, `"ethos-u"`, `"qualcomm-ai"`, `"movidius"`, `"gaudi"`).
+  - `family` is a normalized slug derived from OS drivers, DeviceTree/ACPI IDs, IOKit classes, or exact PCI/USB IDs (for example `"ane"`, `"rknpu"`, `"zhouyi"`, `"hexagon"`, `"nvdla"`, `"hailo-8"`, `"edge-tpu"`, `"cloud-tpu"`, `"intel-npu"`, `"amd-xdna"`, `"ethos-u"`, `"qualcomm-ai"`, `"movidius"`, `"gaudi"`).
   - `architecture` is populated only when reported directly by the OS (such as `"h17"` on Apple Neural Engine).
   - `model` is populated only when hardware IDs uniquely identify a single SKU; shared PCI IDs (such as Hailo `1e60:2864`) leave `model` as `nil`.
 - **Bus & link geometry (`bus`, `pci`, `usb`)**:
@@ -164,7 +164,7 @@ NIF opt-out precedence (highest to lowest):
 ## Platform Support
 
 - **Live hardware tested**: macOS (`aarch64`), Linux (`aarch64`, `x86_64`).
-- **Supported Linux discovery paths**: `/sys/class/accel` (mainline DRM accelerators and legacy `/dev/accel*`), `/sys/class/hailo_chardev`, `/sys/class/apex`, Arm China `armchina` (`/dev/aipu`), Qualcomm `cdsp*` `remoteproc` (`/dev/fastrpc-cdsp*`), VFIO-backed Google Cloud TPUs (`/dev/vfio/*`), and explicit-allowlist PCIe/USB discovery.
+- **Supported Linux discovery paths**: `/sys/class/accel` (mainline DRM accelerators and legacy `/dev/accel*`), `/sys/class/hailo_chardev`, `/sys/class/apex`, Arm China `armchina` (`/dev/aipu`), NVIDIA Tegra NVDLA (`/sys/bus/platform/drivers/nvdla`, DeviceTree `nvidia,*-nvdla`, `/dev/nvhost-nvdla*`), Qualcomm `cdsp*` `remoteproc` (`/dev/fastrpc-cdsp*`), VFIO-backed Google Cloud TPUs (`/dev/vfio/*`), and explicit-allowlist PCIe/USB discovery.
 - **Supported macOS discovery paths**: `IOKit` Apple Neural Engine (`H11ANEIn` + `pmgr`), explicit-allowlist USB (`IOUSBHostDevice`) and PCIe (`IOPCIDevice`) NPUs.
 
 ## License

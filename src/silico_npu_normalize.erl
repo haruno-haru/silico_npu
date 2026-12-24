@@ -377,6 +377,9 @@ classify_by_driver_and_fw(_Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
         <<"memx_cascade_plus_pcie">> -> {<<"MemryX">>, <<"memryx">>, undefined, unknown};
         <<"memx_pcie_ai_chip">> -> {<<"MemryX">>, <<"memryx">>, undefined, unknown};
         <<"tenstorrent">> -> {<<"Tenstorrent">>, <<"tenstorrent">>, undefined, unknown};
+        <<"nvdla">> -> {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
+        <<"nvhost-nvdla">> -> {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
+        <<"nvhost_nvdla">> -> {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
         _ ->
             classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName)
     end.
@@ -390,10 +393,15 @@ classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName) ->
                 <<"CIXH4000">> ->
                     {<<"Arm China">>, <<"zhouyi">>, undefined, unknown};
                 _ ->
-                    case DtCompat of
-                        <<"rockchip,", _/binary>> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
-                        <<"arm,ethos-u", _/binary>> -> {<<"Arm">>, <<"ethos-u">>, undefined, unknown};
-                        _ -> {undefined, undefined, undefined, unknown}
+                    case silico_npu_ids:is_nvidia_nvdla_compatible(DtCompat) of
+                        true ->
+                            {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
+                        false ->
+                            case DtCompat of
+                                <<"rockchip,", _/binary>> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
+                                <<"arm,ethos-u", _/binary>> -> {<<"Arm">>, <<"ethos-u">>, undefined, unknown};
+                                _ -> {undefined, undefined, undefined, unknown}
+                            end
                     end
             end
     end.

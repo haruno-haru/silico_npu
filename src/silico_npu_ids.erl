@@ -2,7 +2,9 @@
 
 -export([
     is_known_npu_usb/2,
-    is_known_npu_pci/3
+    is_known_npu_pci/3,
+    is_nvidia_nvdla_compatible/1,
+    is_nvidia_nvdla_driver/1
 ]).
 
 -spec is_known_npu_usb(non_neg_integer(), non_neg_integer()) -> boolean().
@@ -28,3 +30,17 @@ is_known_npu_pci(16#1da3, D, _) when D =:= 16#0001; D =:= 16#1000; D =:= 16#1010
 is_known_npu_pci(16#1e52, D, _) when D =:= 16#faca; D =:= 16#401e; D =:= 16#b140 -> true;
 is_known_npu_pci(16#1d87, 16#1808, _) -> true;
 is_known_npu_pci(_, _, _) -> false.
+
+-spec is_nvidia_nvdla_compatible(term()) -> boolean().
+is_nvidia_nvdla_compatible(<<"nvidia,nvdla">>) ->
+    true;
+is_nvidia_nvdla_compatible(<<"nvidia,", Rest/binary>>) when byte_size(Rest) > 6 ->
+    binary:part(Rest, byte_size(Rest) - 6, 6) =:= <<"-nvdla">>;
+is_nvidia_nvdla_compatible(_) ->
+    false.
+
+-spec is_nvidia_nvdla_driver(term()) -> boolean().
+is_nvidia_nvdla_driver(<<"nvdla">>) -> true;
+is_nvidia_nvdla_driver(<<"nvhost-nvdla">>) -> true;
+is_nvidia_nvdla_driver(<<"nvhost_nvdla">>) -> true;
+is_nvidia_nvdla_driver(_) -> false.

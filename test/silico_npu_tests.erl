@@ -1196,6 +1196,283 @@ checked_sysfs_dir_listing_test() ->
         _ = file:del_dir_r(TmpRoot)
     end.
 
+tegra_nvdla_discovery_and_normalization_test() ->
+    %% Compatible and driver allowlist predicates
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,tegra194-nvdla">>)),
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,tegra234-nvdla">>)),
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,tegra264-nvdla">>)),
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,nvdla">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,tegra194-pva">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,tegra234-host1x">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,-nvdla">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(<<"nvidia,tegra194-nvdla-falcon">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(<<"other,tegra194-nvdla">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(<<>>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_compatible(undefined)),
+
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_driver(<<"nvdla">>)),
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_driver(<<"nvhost-nvdla">>)),
+    ?assertEqual(true, silico_npu_ids:is_nvidia_nvdla_driver(<<"nvhost_nvdla">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_driver(<<"gk20a">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_driver(<<"nvgpu">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_driver(<<"pva">>)),
+    ?assertEqual(false, silico_npu_ids:is_nvidia_nvdla_driver(undefined)),
+
+    ?assertEqual(true, silico_npu_linux_pure:is_safe_dev_token("nvdla0")),
+    ?assertEqual(true, silico_npu_linux_pure:is_safe_dev_token("nvhost-nvdla1")),
+    ?assertEqual(false, silico_npu_linux_pure:is_safe_dev_token("")),
+    ?assertEqual(false, silico_npu_linux_pure:is_safe_dev_token(".")),
+    ?assertEqual(false, silico_npu_linux_pure:is_safe_dev_token("..")),
+    ?assertEqual(false, silico_npu_linux_pure:is_safe_dev_token("../nvdla0")),
+    ?assertEqual(false, silico_npu_linux_pure:is_safe_dev_token("a/b")),
+
+    ?assertEqual("nvdla0", silico_npu_linux_pure:extract_nvdla_name_from_entry("15880000.nvdla0")),
+    ?assertEqual("nvdla1", silico_npu_linux_pure:extract_nvdla_name_from_entry("158c0000.nvdla1")),
+    ?assertEqual("nvdla0", silico_npu_linux_pure:extract_nvdla_name_from_entry("13e10000.host1x:nvdla0@15880000")),
+    ?assertEqual("nvdla0", silico_npu_linux_pure:extract_nvdla_name_from_entry("nvdla0")),
+
+    %% Temporary sysfs + /dev fixture testing Tegra194 bound dual-DLA, Tegra234 unbound & alt-driver,
+    %% host1x PVA exclusion, Phase 1 + Phase 2 deduplication, missing char node, and accel coexistence.
+    TmpRoot = filename:join(tmp_base_dir(), "silico_npu_nvdla_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    DevRoot = filename:join(TmpRoot, "dev"),
+    DrvRoot = filename:join([TmpRoot, "bus", "platform", "drivers", "nvdla"]),
+    AltDrvRoot = filename:join([TmpRoot, "bus", "platform", "drivers", "nvhost-nvdla"]),
+    PvaDrvRoot = filename:join([TmpRoot, "bus", "platform", "drivers", "pva"]),
+    PlatDevs = filename:join([TmpRoot, "bus", "platform", "devices"]),
+    Host1xT194 = filename:join([TmpRoot, "devices", "platform", "13e10000.host1x"]),
+    Host1xT234 = filename:join([TmpRoot, "devices", "platform", "host1x"]),
+    IommuRoot = filename:join([TmpRoot, "kernel", "iommu_groups"]),
+
+    Dla0 = filename:join(Host1xT194, "15880000.nvdla0"),
+    Dla1 = filename:join(Host1xT194, "158c0000.nvdla1"),
+    Pva0 = filename:join(Host1xT194, "16000000.pva0"),
+    Dla2 = filename:join(Host1xT234, "15880000.nvdla2"),
+    Dla3 = filename:join(Host1xT234, "158c0000.nvdla3"),
+    DlaAccel = filename:join(Host1xT234, "15900000.nvdla4"),
+
+    lists:foreach(
+        fun(D) -> ok = filelib:ensure_dir(filename:join(D, "x")) end,
+        [
+            DevRoot, DrvRoot, AltDrvRoot, PvaDrvRoot, PlatDevs,
+            filename:join(IommuRoot, "28"), filename:join(IommuRoot, "29"),
+            filename:join(Dla0, "of_node"), filename:join(Dla0, "power"),
+            filename:join([Dla0, "13e10000.host1x", "nvhost-ctrl-nvdla0"]),
+            filename:join([Dla0, "13e10000.host1x", "nvhost-nvdla0"]),
+            filename:join(Dla1, "of_node"), filename:join(Dla1, "power"),
+            filename:join([Dla1, "13e10000.host1x", "nvhost-ctrl-nvdla1"]),
+            filename:join([Dla1, "13e10000.host1x", "nvhost-nvdla1"]),
+            filename:join(Pva0, "of_node"),
+            filename:join(Dla2, "power"),
+            filename:join(Dla3, "of_node"), filename:join(Dla3, "power"),
+            filename:join(DlaAccel, "of_node"), filename:join(DlaAccel, "accel")
+        ]
+    ),
+    try
+        %% Tegra194 nvdla0 (bound to nvdla, rw char dev)
+        ok = file:write_file(filename:join([Dla0, "of_node", "compatible"]), <<"nvidia,tegra194-nvdla", 0>>),
+        ok = file:write_file(filename:join([Dla0, "of_node", "name"]), <<"nvdla0", 0>>),
+        ok = file:write_file(filename:join(Dla0, "uevent"), <<
+            "DRIVER=nvdla\n"
+            "OF_NAME=nvdla0\n"
+            "OF_COMPATIBLE_0=nvidia,tegra194-nvdla\n"
+            "OF_COMPATIBLE_N=1\n"
+            "MODALIAS=of:Nnvdla0T(null)Cnvidia,tegra194-nvdla\n"
+        >>),
+        ok = file:write_file(filename:join(Dla0, "modalias"), <<"of:Nnvdla0T(null)Cnvidia,tegra194-nvdla\n">>),
+        ok = file:write_file(filename:join([Dla0, "power", "runtime_status"]), <<"suspended\n">>),
+        ok = file:write_file(filename:join([Dla0, "13e10000.host1x", "nvhost-ctrl-nvdla0", "dev"]), <<"506:54\n">>),
+        ok = file:write_file(filename:join([Dla0, "13e10000.host1x", "nvhost-nvdla0", "dev"]), <<"506:53\n">>),
+        ok = file:make_symlink(DrvRoot, filename:join(Dla0, "driver")),
+        ok = file:make_symlink(filename:join(IommuRoot, "28"), filename:join(Dla0, "iommu_group")),
+        DevNode0 = filename:join(DevRoot, "nvhost-nvdla0"),
+        ok = file:write_file(DevNode0, <<>>),
+        ok = file:change_mode(DevNode0, 8#660),
+
+        %% Tegra194 nvdla1 (bound to nvdla, read-only char dev -> accessible=false for non-root)
+        ok = file:write_file(filename:join([Dla1, "of_node", "compatible"]), <<"nvidia,tegra194-nvdla", 0>>),
+        ok = file:write_file(filename:join([Dla1, "of_node", "name"]), <<"nvdla1", 0>>),
+        ok = file:write_file(filename:join(Dla1, "uevent"), <<
+            "DRIVER=nvdla\n"
+            "OF_NAME=nvdla1\n"
+            "OF_COMPATIBLE_0=nvidia,tegra194-nvdla\n"
+            "OF_COMPATIBLE_N=1\n"
+            "MODALIAS=of:Nnvdla1T(null)Cnvidia,tegra194-nvdla\n"
+        >>),
+        ok = file:write_file(filename:join(Dla1, "modalias"), <<"of:Nnvdla1T(null)Cnvidia,tegra194-nvdla\n">>),
+        ok = file:write_file(filename:join([Dla1, "power", "runtime_status"]), <<"active\n">>),
+        ok = file:write_file(filename:join([Dla1, "13e10000.host1x", "nvhost-ctrl-nvdla1", "dev"]), <<"506:58\n">>),
+        ok = file:write_file(filename:join([Dla1, "13e10000.host1x", "nvhost-nvdla1", "dev"]), <<"506:57\n">>),
+        ok = file:make_symlink(DrvRoot, filename:join(Dla1, "driver")),
+        ok = file:make_symlink(filename:join(IommuRoot, "29"), filename:join(Dla1, "iommu_group")),
+        DevNode1 = filename:join(DevRoot, "nvhost-nvdla1"),
+        ok = file:write_file(DevNode1, <<>>),
+        ok = file:change_mode(DevNode1, 8#440),
+
+        %% Non-NVDLA Tegra vision accelerator (must be ignored)
+        ok = file:write_file(filename:join([Pva0, "of_node", "compatible"]), <<"nvidia,tegra194-pva", 0>>),
+        ok = file:write_file(filename:join(Pva0, "uevent"), <<"DRIVER=pva\nOF_NAME=pva0\nOF_COMPATIBLE_0=nvidia,tegra194-pva\n">>),
+        ok = file:make_symlink(PvaDrvRoot, filename:join(Pva0, "driver")),
+
+        %% Tegra234 unbound NVDLA matched via uevent OF_COMPATIBLE_0 fallback (no of_node/compatible)
+        ok = file:write_file(filename:join(Dla2, "uevent"), <<
+            "OF_NAME=nvdla2\n"
+            "OF_COMPATIBLE_0=nvidia,tegra234-nvdla\n"
+            "OF_COMPATIBLE_N=1\n"
+        >>),
+        ok = file:write_file(filename:join([Dla2, "power", "runtime_status"]), <<"suspended\n">>),
+
+        %% Tegra234 NVDLA bound to alt driver name with multi-entry DT compatible + char node
+        ok = file:write_file(filename:join([Dla3, "of_node", "compatible"]),
+                             <<"vendor,custom-dla", 0, "nvidia,tegra234-nvdla", 0>>),
+        ok = file:write_file(filename:join([Dla3, "of_node", "name"]), <<"nvdla3", 0>>),
+        ok = file:write_file(filename:join([Dla3, "power", "runtime_status"]), <<"active\n">>),
+        ok = file:make_symlink(AltDrvRoot, filename:join(Dla3, "driver")),
+        DevNode3 = filename:join(DevRoot, "nvhost-nvdla3"),
+        ok = file:write_file(DevNode3, <<>>),
+        ok = file:change_mode(DevNode3, 8#660),
+
+        %% Bound nvdla device with an accel/ subdir (must be skipped by probe_tegra_nvdla_dir to let accel own it)
+        ok = file:write_file(filename:join([DlaAccel, "of_node", "compatible"]), <<"nvidia,tegra234-nvdla", 0>>),
+        ok = file:make_symlink(DrvRoot, filename:join(DlaAccel, "driver")),
+
+        %% Populate drivers/nvdla and bus/platform/devices symlinks + non-device sysfs entries
+        ok = file:write_file(filename:join(DrvRoot, "bind"), <<>>),
+        ok = file:write_file(filename:join(DrvRoot, "unbind"), <<>>),
+        ok = file:write_file(filename:join(DrvRoot, "uevent"), <<>>),
+        ok = file:make_symlink(TmpRoot, filename:join(DrvRoot, "module")),
+        ok = file:make_symlink(Dla0, filename:join(DrvRoot, "15880000.nvdla0")),
+        ok = file:make_symlink(Dla1, filename:join(DrvRoot, "158c0000.nvdla1")),
+        ok = file:make_symlink(DlaAccel, filename:join(DrvRoot, "15900000.nvdla4")),
+
+        ok = file:make_symlink(Dla0, filename:join(PlatDevs, "15880000.nvdla0")),
+        ok = file:make_symlink(Dla1, filename:join(PlatDevs, "158c0000.nvdla1")),
+        ok = file:make_symlink(Pva0, filename:join(PlatDevs, "16000000.pva0")),
+        ok = file:make_symlink(Dla2, filename:join(PlatDevs, "15880000.nvdla2")),
+        ok = file:make_symlink(Dla3, filename:join(PlatDevs, "158c0000.nvdla3")),
+        ok = file:make_symlink(DlaAccel, filename:join(PlatDevs, "15900000.nvdla4")),
+
+        ResolveFun = fun silico_npu_linux_pure:resolve_realpath/1,
+        {P1Devs, P1Warns, P1Comp} = silico_npu_linux_pure:probe_tegra_nvdla_dir(DrvRoot, DevRoot, ResolveFun),
+        {P2Devs, P2Warns, P2Comp} = silico_npu_linux_pure:probe_platform_nvdla_dir(PlatDevs, DevRoot, ResolveFun),
+        ?assertEqual(true, P1Comp),
+        ?assertEqual(true, P2Comp),
+        ?assertEqual([], P1Warns),
+        ?assertEqual([], P2Warns),
+        ?assertEqual(2, length(P1Devs)),
+        ?assertEqual(5, length(P2Devs)),
+
+        %% Include a synthetic Phase 1 accel0 for DlaAccel so Phase 2 DlaAccel deduplicates cleanly too.
+        {ok, DlaAccelReal} = silico_npu_linux_pure:resolve_realpath(DlaAccel),
+        AccelDev = #{
+            id => list_to_binary(DlaAccelReal),
+            name => <<"accel0">>,
+            bus => soc,
+            phase => 1,
+            driver => <<"nvdla">>,
+            state => ready,
+            device_path => <<"/dev/accel/accel0">>,
+            accessible => true,
+            details => #{
+                <<"linux.subsystem">> => <<"accel">>,
+                <<"dt.compatible">> => <<"nvidia,tegra234-nvdla">>
+            }
+        },
+        Snap = silico_npu:normalize_raw(#{
+            os => linux,
+            arch => aarch64,
+            kernel_release => <<"5.15.0">>,
+            complete => true,
+            warnings => P1Warns ++ P2Warns,
+            raw_devices => [AccelDev] ++ P1Devs ++ P2Devs
+        }, pure_erlang),
+        ?assertEqual([], maps:get(warnings, maps:get(probe, Snap))),
+        Devs = maps:get(devices, Snap),
+        ?assertEqual(5, length(Devs)),
+
+        ByName = maps:from_list([{maps:get(name, D), D} || D <- Devs]),
+        D0 = maps:get(<<"nvdla0">>, ByName),
+        D1 = maps:get(<<"nvdla1">>, ByName),
+        D2 = maps:get(<<"nvdla2">>, ByName),
+        D3 = maps:get(<<"nvdla3">>, ByName),
+        DAccel = maps:get(<<"accel0">>, ByName),
+
+        ?assertEqual(<<"NVIDIA">>, maps:get(vendor, D0)),
+        ?assertEqual(<<"nvdla">>, maps:get(family, D0)),
+        ?assertEqual(soc, maps:get(bus, D0)),
+        ?assertEqual(<<"nvdla">>, maps:get(driver, D0)),
+        ?assertEqual(ready, maps:get(state, D0)),
+        ?assertEqual(list_to_binary(DevNode0), maps:get(device_path, D0)),
+        ?assertEqual(true, maps:get(accessible, D0)),
+        ?assertEqual([28], maps:get(iommu_groups, D0)),
+        ?assertEqual(<<"nvidia,tegra194-nvdla">>, maps:get(<<"dt.compatible">>, maps:get(details, D0))),
+        ?assertEqual(506, maps:get(<<"linux.dev_major">>, maps:get(details, D0))),
+        ?assertEqual(53, maps:get(<<"linux.dev_minor">>, maps:get(details, D0))),
+        ?assertEqual(<<"suspended">>, maps:get(<<"linux.power_runtime_status">>, maps:get(details, D0))),
+
+        ?assertEqual(<<"NVIDIA">>, maps:get(vendor, D1)),
+        ?assertEqual(<<"nvdla">>, maps:get(family, D1)),
+        ?assertEqual(ready, maps:get(state, D1)),
+        ?assertEqual(list_to_binary(DevNode1), maps:get(device_path, D1)),
+        case is_effective_root() of
+            true -> ok;
+            false -> ?assertEqual(false, maps:get(accessible, D1))
+        end,
+        ?assertEqual([29], maps:get(iommu_groups, D1)),
+        ?assertEqual(506, maps:get(<<"linux.dev_major">>, maps:get(details, D1))),
+        ?assertEqual(57, maps:get(<<"linux.dev_minor">>, maps:get(details, D1))),
+        ?assertEqual(<<"active">>, maps:get(<<"linux.power_runtime_status">>, maps:get(details, D1))),
+
+        %% Unbound Tegra234 device
+        ?assertEqual(<<"NVIDIA">>, maps:get(vendor, D2)),
+        ?assertEqual(<<"nvdla">>, maps:get(family, D2)),
+        ?assertEqual(unknown, maps:get(state, D2)),
+        ?assertNot(maps:is_key(driver, D2)),
+        ?assertNot(maps:is_key(device_path, D2)),
+        ?assertNot(maps:is_key(accessible, D2)),
+        ?assertEqual(<<"nvidia,tegra234-nvdla">>, maps:get(<<"dt.compatible">>, maps:get(details, D2))),
+
+        %% Alt-driver Tegra234 device
+        ?assertEqual(<<"NVIDIA">>, maps:get(vendor, D3)),
+        ?assertEqual(<<"nvdla">>, maps:get(family, D3)),
+        ?assertEqual(<<"nvhost-nvdla">>, maps:get(driver, D3)),
+        ?assertEqual(ready, maps:get(state, D3)),
+        ?assertEqual(list_to_binary(DevNode3), maps:get(device_path, D3)),
+        ?assertEqual(true, maps:get(accessible, D3)),
+        ?assertEqual(<<"nvidia,tegra234-nvdla">>, maps:get(<<"dt.compatible">>, maps:get(details, D3))),
+
+        %% DRM accel coexistence deduped cleanly
+        ?assertEqual(<<"NVIDIA">>, maps:get(vendor, DAccel)),
+        ?assertEqual(<<"nvdla">>, maps:get(family, DAccel)),
+        ?assertEqual(<<"/dev/accel/accel0">>, maps:get(device_path, DAccel)),
+
+        %% Missing char device node on bound driver emits exact warning without setting accessible
+        ok = file:delete(DevNode0),
+        {P1MissDevs, P1MissWarns, true} = silico_npu_linux_pure:probe_tegra_nvdla_dir(DrvRoot, DevRoot, ResolveFun),
+        ?assert(lists:member(list_to_binary("missing_device_node:" ++ DevNode0), P1MissWarns)),
+        MissSnap = silico_npu:normalize_raw(#{
+            os => linux, arch => aarch64, warnings => P1MissWarns, raw_devices => P1MissDevs
+        }, pure_erlang),
+        MissByName = maps:from_list([{maps:get(name, D), D} || D <- maps:get(devices, MissSnap)]),
+        MissD0 = maps:get(<<"nvdla0">>, MissByName),
+        ?assertNot(maps:is_key(device_path, MissD0)),
+        ?assertNot(maps:is_key(accessible, MissD0)),
+
+        %% Source-level parity guard confirming C NIF implements both Tegra NVDLA probes and predicates
+        CPath = filename:join(["c_src", "silico_npu_nif.c"]),
+        case filelib:is_regular(CPath) of
+            false ->
+                ok;
+            true ->
+                {ok, CBin} = file:read_file(CPath),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"probe_linux_tegra_nvdla(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"probe_linux_platform_nvdla(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"is_nvidia_nvdla_compatible_str(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"is_nvidia_nvdla_driver(">>))
+        end
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
 is_effective_root() ->
     case os:type() of
         {unix, _} -> string:trim(os:cmd("id -u")) =:= "0";
