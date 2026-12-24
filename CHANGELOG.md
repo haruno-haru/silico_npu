@@ -2,6 +2,11 @@
 
 All notable changes to `silico_npu` are documented in this file.
 
+## [0.1.3] - 2026-12-24
+
+### Added
+- Zero-wake Linux NVIDIA Jetson NVDLA platform NPU discovery across both the C11 NIF and `pure_erlang` backend (`/sys/bus/platform/drivers/nvdla`, DeviceTree `nvidia,*-nvdla`, `/dev/nvhost-nvdla*`), normalized to `vendor: "NVIDIA"` and `family: "nvdla"` with DRM `accel/` coexistence and non-NVDLA block exclusion.
+
 ## [0.1.2] - 2026-12-21
 
 ### Changed

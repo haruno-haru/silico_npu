@@ -73,7 +73,7 @@ iex> Silico.NPU.probe()
 ```elixir
 # mix.exs
 def deps do
-  [{:silico_npu, "~> 0.1.2"}]
+  [{:silico_npu, "~> 0.1.3"}]
 end
 ```
 
@@ -91,7 +91,7 @@ json = Jason.encode!(snap)                              # also supports Elixir 1
 
 ```erlang
 %% rebar.config
-{deps, [{silico_npu, "0.1.2"}]}.
+{deps, [{silico_npu, "0.1.3"}]}.
 ```
 
 ```erlang
