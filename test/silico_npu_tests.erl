@@ -790,6 +790,53 @@ darwin_pure_ioreg_parsers_test() ->
     ?assertEqual(<<"hailo-8">>, maps:get(family, HailoPci)),
     ?assertEqual(16#2864, maps:get(device_id, maps:get(pci, HailoPci))).
 
+darwin_pure_ane_rtbuddy_parent_naming_test() ->
+    %% H11ANEIn devices under RTBuddyService wrappers lacking DT "name"/"compatible"
+    %% properties must resolve each service's own entry name rather than "RTBuddyService".
+    AneTreeBin = <<
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o ane@11000000  <class AppleARMIODevice, id 0x100000300>\n"
+        "        +-o RTBuddy(ANE)  <class RTBuddy, id 0x100000320>\n"
+        "          +-o RTBuddyService  <class RTBuddyService, id 0x100000330>\n"
+        "            +-o H11ANE  <class H11ANEIn, id 0x100000340>\n"
+        "                {\n"
+        "                  \"CFBundleIdentifier\" = \"com.apple.driver.AppleH16ANEInterface\"\n"
+        "                  \"IOProviderClass\" = \"RTBuddyService\"\n"
+        "                  \"DeviceProperties\" = {\"ANEDevicePropertyNumANECores\"=16,\"ANEDevicePropertyTypeANEArchitectureTypeStr\"=\"h17\",\"ANEDevicePropertyBondedModeSupported\"=1}\n"
+        "                }\n"
+        "+-o Root  <class IORegistryEntry, id 0x100000100>\n"
+        "  +-o HostPlatform  <class IOPlatformExpertDevice, id 0x100000200>\n"
+        "    +-o AppleARMPE  <class AppleARMPE, id 0x100000210>\n"
+        "      +-o ane1@21000000  <class AppleARMIODevice, id 0x100000400>\n"
+        "        +-o RTBuddy(ANE1)  <class RTBuddy, id 0x100000420>\n"
+        "          +-o RTBuddyService  <class RTBuddyService, id 0x100000430>\n"
+        "            +-o H11ANE1  <class H11ANEIn, id 0x100000440>\n"
+        "                {\n"
+        "                  \"CFBundleIdentifier\" = \"com.apple.driver.AppleH16ANEInterface\"\n"
+        "                  \"IOProviderClass\" = \"RTBuddyService\"\n"
+        "                  \"DeviceProperties\" = {\"ANEDevicePropertyNumANECores\"=16,\"ANEDevicePropertyTypeANEArchitectureTypeStr\"=\"h17\",\"ANEDevicePropertyBondedModeSupported\"=1}\n"
+        "                }\n"
+    >>,
+    ParentBin = <<
+        "+-o RTBuddyService  <class RTBuddyService, id 0x100000330>\n"
+        "    {\n      \"IOClass\" = \"RTBuddyService\"\n      \"role\" = \"ANE\"\n    }\n"
+        "+-o RTBuddyService  <class RTBuddyService, id 0x100000430>\n"
+        "    {\n      \"IOClass\" = \"RTBuddyService\"\n      \"role\" = \"ANE1\"\n    }\n"
+    >>,
+    ParentMap = silico_npu_darwin_pure:parse_ioreg_ane_parents(ParentBin),
+    RawDevs = silico_npu_darwin_pure:parse_ioreg_ane(AneTreeBin, undefined, ParentMap),
+    ?assertEqual([<<"H11ANE">>, <<"H11ANE1">>], [maps:get(name, D) || D <- RawDevs]),
+    ?assertEqual([<<"H11ANE">>, <<"H11ANE1">>],
+                 [maps:get(name, D) || D <- silico_npu_darwin_pure:parse_ioreg_ane(AneTreeBin, undefined)]),
+    [D0, D1] = RawDevs,
+    ?assertNot(maps:is_key(<<"dt.compatible">>, maps:get(details, D0))),
+    ?assertEqual(true, maps:get(<<"iokit.bonded_mode_supported">>, maps:get(details, D0))),
+    ?assertEqual({16, 16}, {maps:get(cores, D0), maps:get(cores, D1)}),
+    Snap = silico_npu:normalize_raw(#{os => macos, arch => aarch64, raw_devices => RawDevs}, pure_erlang),
+    ?assertEqual([<<"H11ANE1">>, <<"H11ANE">>], [maps:get(name, D) || D <- maps:get(devices, Snap)]).
+
 nif_disable_precedence_test() ->
     ?assertEqual(false, silico_npu_nif:resolve_nif_disabled(#{}, true)),
     ?assertEqual(true, silico_npu_nif:resolve_nif_disabled(#{}, false)),

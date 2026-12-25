@@ -207,16 +207,6 @@ parse_ioreg_ane(Bin, PmgrFreq, ParentMap) when is_binary(Bin), is_map(ParentMap)
             ParentProps = lookup_parent_props(ParentInfo, ParentMap),
             ParentPropName = maps:get(name, ParentProps, undefined),
             ParentCompat = maps:get(compatible, ParentProps, undefined),
-            ParentBareName =
-                case ParentInfo of
-                    {ParentSeg, _} ->
-                        case strip_at_location(ParentSeg) of
-                            <<>> -> undefined;
-                            B -> B
-                        end;
-                    _ ->
-                        undefined
-                end,
 
             Details0 = #{<<"iokit.class">> => <<"H11ANEIn">>},
             Details1 = maybe_put(Details0, <<"dt.compatible">>, ParentCompat),
@@ -236,7 +226,9 @@ parse_ioreg_ane(Bin, PmgrFreq, ParentMap) when is_binary(Bin), is_map(ParentMap)
                     {Min, Max, Src} -> {Min, Max, Details7#{<<"pmgr.freq_source">> => Src}};
                     undefined -> {undefined, undefined, Details7}
                 end,
-            Name = pick_first_nonempty([ParentPropName, ParentBareName, EntryName, <<"ane">>]),
+            %% Match IOKit NIF precedence: parent "name" property, then H11ANEIn entry name, then "ane".
+            %% Do not fall back to the parent's bare registry segment (e.g. "RTBuddyService").
+            Name = pick_first_nonempty([ParentPropName, strip_at_location(EntryName), <<"ane">>]),
             Dev0 = #{
                 name => Name,
                 bus => soc,
