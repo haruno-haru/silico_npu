@@ -1520,6 +1520,358 @@ tegra_nvdla_discovery_and_normalization_test() ->
         _ = file:del_dir_r(TmpRoot)
     end.
 
+google_tensor_edgetpu_discovery_and_deduplication_test() ->
+    %% Compatible, driver, and platform node allowlist predicates for Tensor G1..G4
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,darwinn">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,edgetpu">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,edgetpu-gs101">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,edgetpu-rio">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,edgetpu-zucca">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,abrolhos">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,janeiro">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,rio">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_compatible(<<"google,zucca">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(<<"google,edgetpu-">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(<<"google,gs101-thermal">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(<<"google,gxp">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(<<"google,aoc">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(<<"fsl,rio">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(<<>>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_compatible(undefined)),
+
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_driver(<<"edgetpu_platform">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_driver(<<"edgetpu-platform">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_driver(<<"edgetpu">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_driver(<<"apex">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_driver(<<"gxp">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_driver(undefined)),
+
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_node_name(<<"abrolhos">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_node_name(<<"janeiro">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_node_name(<<"rio">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_node_name(<<"zucca">>)),
+    ?assertEqual(true, silico_npu_ids:is_google_edgetpu_node_name("janeiro")),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_node_name(<<"edgetpu-soc">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_node_name(<<"gxp">>)),
+    ?assertEqual(false, silico_npu_ids:is_google_edgetpu_node_name(undefined)),
+
+    %% Mock sysfs + /dev fixture testing:
+    %%  - /sys/class/edgetpu symlink dedup (edgetpu-soc + janeiro -> ONE physical device)
+    %%  - Tensor G1 (abrolhos), G2 (janeiro), G3 (rio), G4 (zucca)
+    %%  - /dev/edgetpu symlink preference vs /dev/<chip> vs /dev/edgetpu-soc fallback
+    %%  - Bounded firmware_version / firmware_type reading
+    %%  - Unreadable class subdir lexical symlink fallback + driver merge
+    %%  - Negative controls (google,gxp, google,aoc, fsl,rio)
+    TmpRoot = filename:join(tmp_base_dir(), "silico_npu_edgetpu_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    DevRoot = filename:join(TmpRoot, "dev"),
+    DevRootRio = filename:join(TmpRoot, "dev_rio"),
+    DevRootEmpty = filename:join(TmpRoot, "dev_empty"),
+    ClassRoot = filename:join([TmpRoot, "class", "edgetpu"]),
+    ClassRootRio = filename:join([TmpRoot, "class_rio", "edgetpu"]),
+    DrvRoot = filename:join([TmpRoot, "bus", "platform", "drivers", "edgetpu_platform"]),
+    PlatDevs = filename:join([TmpRoot, "bus", "platform", "devices"]),
+    PlatBase = filename:join([TmpRoot, "devices", "platform"]),
+    IommuRoot = filename:join([TmpRoot, "kernel", "iommu_groups"]),
+
+    Janeiro = filename:join(PlatBase, "1ce00000.janeiro"),
+    Abrolhos = filename:join(PlatBase, "1ce00000.abrolhos"),
+    Rio = filename:join(PlatBase, "1ce00000.rio"),
+    Zucca = filename:join(PlatBase, "1ce00000.zucca"),
+    Gxp = filename:join(PlatBase, "1d000000.gxp"),
+    Aoc = filename:join(PlatBase, "1e000000.aoc"),
+    FslRio = filename:join(PlatBase, "1f000000.rio"),
+
+    lists:foreach(
+        fun(D) -> ok = filelib:ensure_dir(filename:join(D, "x")) end,
+        [
+            DevRoot, DevRootRio, DevRootEmpty, ClassRoot, ClassRootRio,
+            DrvRoot, filename:join(DrvRoot, "module"), PlatDevs,
+            filename:join(IommuRoot, "6"), filename:join(IommuRoot, "7"), filename:join(IommuRoot, "8"),
+            filename:join(Janeiro, "of_node"), filename:join(Janeiro, "power"),
+            filename:join([Janeiro, "edgetpu", "edgetpu-soc"]),
+            filename:join([Janeiro, "edgetpu", "janeiro"]),
+            filename:join(Abrolhos, "of_node"), filename:join(Abrolhos, "power"),
+            filename:join([Abrolhos, "edgetpu", "abrolhos"]),
+            filename:join([Abrolhos, "edgetpu", "edgetpu-soc"]),
+            filename:join(Rio, "of_node"), filename:join(Rio, "power"),
+            filename:join([Rio, "edgetpu", "edgetpu-soc"]),
+            filename:join(Zucca, "power"),
+            filename:join(Gxp, "of_node"),
+            filename:join(Aoc, "of_node"),
+            filename:join(FslRio, "of_node")
+        ]
+    ),
+    try
+        ok = file:write_file(filename:join([DrvRoot, "module", "version"]), <<"1.0\n">>),
+
+        %% Tensor G2 (janeiro): both edgetpu-soc and janeiro class entries point to 1ce00000.janeiro
+        ok = file:write_file(filename:join([Janeiro, "of_node", "compatible"]), <<"google,darwinn", 0>>),
+        ok = file:write_file(filename:join([Janeiro, "of_node", "name"]), <<"janeiro", 0>>),
+        ok = file:write_file(filename:join(Janeiro, "modalias"), <<"of:NjaneiroT(null)Cgoogle,darwinn\n">>),
+        ok = file:write_file(filename:join(Janeiro, "uevent"), <<
+            "DRIVER=edgetpu_platform\n"
+            "OF_NAME=janeiro\n"
+            "OF_COMPATIBLE_0=google,darwinn\n"
+            "OF_COMPATIBLE_N=1\n"
+        >>),
+        ok = file:write_file(filename:join([Janeiro, "power", "runtime_status"]), <<"suspended\n">>),
+        ok = file:write_file(filename:join(Janeiro, "firmware_version"), <<"1.0 vii=2 kci=3 cl=100000000\n">>),
+        ok = file:write_file(filename:join(Janeiro, "firmware_type"), <<"prod\n">>),
+        ok = file:write_file(filename:join([Janeiro, "edgetpu", "janeiro", "dev"]), <<"487:0\n">>),
+        ok = file:write_file(filename:join([Janeiro, "edgetpu", "edgetpu-soc", "dev"]), <<"487:1\n">>),
+        ok = file:make_symlink("../../../1ce00000.janeiro", filename:join([Janeiro, "edgetpu", "janeiro", "device"])),
+        ok = file:make_symlink("../../../1ce00000.janeiro", filename:join([Janeiro, "edgetpu", "edgetpu-soc", "device"])),
+        ok = file:make_symlink(DrvRoot, filename:join(Janeiro, "driver")),
+        ok = file:make_symlink(filename:join(IommuRoot, "7"), filename:join(Janeiro, "iommu_group")),
+        DevJaneiro = filename:join(DevRoot, "janeiro"),
+        DevEdgetpu = filename:join(DevRoot, "edgetpu"),
+        DevEdgetpuSoc = filename:join(DevRoot, "edgetpu-soc"),
+        ok = file:write_file(DevJaneiro, <<>>),
+        ok = file:change_mode(DevJaneiro, 8#660),
+        ok = file:make_symlink(DevJaneiro, DevEdgetpu),
+        ok = file:write_file(DevEdgetpuSoc, <<>>),
+        ok = file:change_mode(DevEdgetpuSoc, 8#600),
+
+        %% Tensor G1 (abrolhos): abrolhos + edgetpu-soc point to 1ce00000.abrolhos; uses /dev/abrolhos
+        ok = file:write_file(filename:join([Abrolhos, "of_node", "compatible"]), <<"google,edgetpu-gs101", 0>>),
+        ok = file:write_file(filename:join([Abrolhos, "of_node", "name"]), <<"abrolhos", 0>>),
+        ok = file:write_file(filename:join(Abrolhos, "uevent"), <<
+            "DRIVER=edgetpu_platform\n"
+            "OF_NAME=abrolhos\n"
+            "OF_COMPATIBLE_0=google,edgetpu-gs101\n"
+        >>),
+        ok = file:write_file(filename:join([Abrolhos, "power", "runtime_status"]), <<"active\n">>),
+        ok = file:write_file(filename:join(Abrolhos, "firmware_version"), <<"1.0 abrolhos\n">>),
+        ok = file:write_file(filename:join(Abrolhos, "firmware_type"), <<"prod\n">>),
+        ok = file:write_file(filename:join([Abrolhos, "edgetpu", "abrolhos", "dev"]), <<"488:0\n">>),
+        ok = file:write_file(filename:join([Abrolhos, "edgetpu", "edgetpu-soc", "dev"]), <<"488:1\n">>),
+        ok = file:make_symlink("../../../1ce00000.abrolhos", filename:join([Abrolhos, "edgetpu", "abrolhos", "device"])),
+        ok = file:make_symlink("../../../1ce00000.abrolhos", filename:join([Abrolhos, "edgetpu", "edgetpu-soc", "device"])),
+        ok = file:make_symlink(DrvRoot, filename:join(Abrolhos, "driver")),
+        ok = file:make_symlink(filename:join(IommuRoot, "6"), filename:join(Abrolhos, "iommu_group")),
+        DevAbrolhos = filename:join(DevRoot, "abrolhos"),
+        ok = file:write_file(DevAbrolhos, <<>>),
+        ok = file:change_mode(DevAbrolhos, 8#660),
+
+        %% Class symlinks for G2 (janeiro + edgetpu-soc) and G1 (abrolhos)
+        ok = file:make_symlink("../../devices/platform/1ce00000.janeiro/edgetpu/edgetpu-soc",
+                               filename:join(ClassRoot, "edgetpu-soc")),
+        ok = file:make_symlink("../../devices/platform/1ce00000.janeiro/edgetpu/janeiro",
+                               filename:join(ClassRoot, "janeiro")),
+        ok = file:make_symlink("../../devices/platform/1ce00000.abrolhos/edgetpu/abrolhos",
+                               filename:join(ClassRoot, "abrolhos")),
+
+        %% Tensor G3 (rio): only edgetpu-soc class node + /dev/edgetpu-soc fallback + oversized fw attrs rejected
+        ok = file:write_file(filename:join([Rio, "of_node", "compatible"]), <<"google,edgetpu-rio", 0>>),
+        ok = file:write_file(filename:join([Rio, "of_node", "name"]), <<"rio", 0>>),
+        ok = file:write_file(filename:join(Rio, "firmware_version"), binary:copy(<<"v">>, 256)),
+        ok = file:write_file(filename:join(Rio, "firmware_type"), binary:copy(<<"t">>, 64)),
+        ok = file:write_file(filename:join([Rio, "edgetpu", "edgetpu-soc", "dev"]), <<"489:1\n">>),
+        ok = file:make_symlink("../../../1ce00000.rio", filename:join([Rio, "edgetpu", "edgetpu-soc", "device"])),
+        ok = file:make_symlink(DrvRoot, filename:join(Rio, "driver")),
+        ok = file:make_symlink(filename:join(IommuRoot, "8"), filename:join(Rio, "iommu_group")),
+        ok = file:make_symlink("../../devices/platform/1ce00000.rio/edgetpu/edgetpu-soc",
+                               filename:join(ClassRootRio, "edgetpu-soc")),
+        DevRioSoc = filename:join(DevRootRio, "edgetpu-soc"),
+        ok = file:write_file(DevRioSoc, <<>>),
+        ok = file:change_mode(DevRioSoc, 8#660),
+
+        %% Tensor G4 (zucca): unbound platform device matched via uevent OF_COMPATIBLE_0
+        ok = file:write_file(filename:join(Zucca, "uevent"), <<
+            "OF_NAME=zucca\n"
+            "OF_COMPATIBLE_0=google,edgetpu-zucca\n"
+            "OF_COMPATIBLE_N=1\n"
+        >>),
+        ok = file:write_file(filename:join([Zucca, "power", "runtime_status"]), <<"suspended\n">>),
+
+        %% Negative controls (must never be detected as Edge TPU)
+        ok = file:write_file(filename:join([Gxp, "of_node", "compatible"]), <<"google,gxp", 0>>),
+        ok = file:write_file(filename:join([Aoc, "of_node", "compatible"]), <<"google,aoc", 0>>),
+        ok = file:write_file(filename:join([FslRio, "of_node", "compatible"]), <<"fsl,rio", 0>>),
+        ok = file:write_file(filename:join([FslRio, "of_node", "name"]), <<"rio", 0>>),
+
+        %% Populate drivers/edgetpu_platform and bus/platform/devices
+        ok = file:write_file(filename:join(DrvRoot, "bind"), <<>>),
+        ok = file:make_symlink(Janeiro, filename:join(DrvRoot, "1ce00000.janeiro")),
+        ok = file:make_symlink(Abrolhos, filename:join(DrvRoot, "1ce00000.abrolhos")),
+        ok = file:make_symlink(Janeiro, filename:join(PlatDevs, "1ce00000.janeiro")),
+        ok = file:make_symlink(Abrolhos, filename:join(PlatDevs, "1ce00000.abrolhos")),
+        ok = file:make_symlink(Zucca, filename:join(PlatDevs, "1ce00000.zucca")),
+        ok = file:make_symlink(Gxp, filename:join(PlatDevs, "1d000000.gxp")),
+        ok = file:make_symlink(Aoc, filename:join(PlatDevs, "1e000000.aoc")),
+        ok = file:make_symlink(FslRio, filename:join(PlatDevs, "1f000000.rio")),
+
+        ResolveFun = fun silico_npu_linux_pure:resolve_realpath/1,
+        {ClassDevs, ClassWarns, true} = silico_npu_linux_pure:probe_edgetpu_class_dir(ClassRoot, DevRoot, ResolveFun),
+        {DrvDevs, DrvWarns, true} = silico_npu_linux_pure:probe_edgetpu_platform_driver_dir(DrvRoot, DevRoot, ResolveFun),
+        {PlatFound, PlatWarns, true} = silico_npu_linux_pure:probe_platform_edgetpu_dir(PlatDevs, DevRoot, ResolveFun),
+        ?assertEqual([], ClassWarns),
+        ?assertEqual([], DrvWarns),
+        ?assertEqual([], PlatWarns),
+        %% ClassRoot had 3 entries (edgetpu-soc + janeiro -> 1ce00000.janeiro, abrolhos -> 1ce00000.abrolhos) -> 2 devices!
+        ?assertEqual(2, length(ClassDevs)),
+        %% PlatDevs had 6 entries, only 3 are Google Tensor Edge TPU (janeiro, abrolhos, zucca); gxp/aoc/fsl,rio excluded!
+        ?assertEqual(3, length(PlatFound)),
+
+        Snap = silico_npu:normalize_raw(#{
+            os => linux,
+            arch => aarch64,
+            kernel_release => <<"6.1.0">>,
+            complete => true,
+            warnings => ClassWarns ++ DrvWarns ++ PlatWarns,
+            raw_devices => ClassDevs ++ DrvDevs ++ PlatFound
+        }, pure_erlang),
+        Devs = maps:get(devices, Snap),
+        ?assertEqual(3, length(Devs)),
+        ByName = maps:from_list([{maps:get(name, D), D} || D <- Devs]),
+
+        %% Verify Tensor G2 (janeiro) deduplicated cleanly
+        DJ = maps:get(<<"janeiro">>, ByName),
+        ?assertEqual(<<"Google">>, maps:get(vendor, DJ)),
+        ?assertEqual(<<"edge-tpu">>, maps:get(family, DJ)),
+        ?assertEqual(soc, maps:get(bus, DJ)),
+        ?assertEqual(<<"edgetpu_platform">>, maps:get(driver, DJ)),
+        ?assertEqual(<<"1.0">>, maps:get(driver_version, DJ)),
+        ?assertEqual(ready, maps:get(state, DJ)),
+        ?assertEqual(list_to_binary(DevEdgetpu), maps:get(device_path, DJ)),
+        ?assertEqual(true, maps:get(accessible, DJ)),
+        ?assertEqual([7], maps:get(iommu_groups, DJ)),
+        DJDetails = maps:get(details, DJ),
+        ?assertEqual(<<"edgetpu">>, maps:get(<<"linux.subsystem">>, DJDetails)),
+        ?assertEqual(487, maps:get(<<"linux.dev_major">>, DJDetails)),
+        ?assertEqual(0, maps:get(<<"linux.dev_minor">>, DJDetails)),
+        ?assertEqual(<<"google,darwinn">>, maps:get(<<"dt.compatible">>, DJDetails)),
+        ?assertEqual(<<"1.0 vii=2 kci=3 cl=100000000">>, maps:get(<<"edgetpu.firmware_version">>, DJDetails)),
+        ?assertEqual(<<"prod">>, maps:get(<<"edgetpu.firmware_type">>, DJDetails)),
+        ?assertEqual(<<"suspended">>, maps:get(<<"linux.power_runtime_status">>, DJDetails)),
+
+        %% Verify Tensor G1 (abrolhos) uses /dev/abrolhos (does not steal /dev/edgetpu -> /dev/janeiro)
+        DA = maps:get(<<"abrolhos">>, ByName),
+        ?assertEqual(<<"Google">>, maps:get(vendor, DA)),
+        ?assertEqual(<<"edge-tpu">>, maps:get(family, DA)),
+        ?assertEqual(<<"edgetpu_platform">>, maps:get(driver, DA)),
+        ?assertEqual(list_to_binary(DevAbrolhos), maps:get(device_path, DA)),
+        ?assertEqual(true, maps:get(accessible, DA)),
+        ?assertEqual([6], maps:get(iommu_groups, DA)),
+        ?assertEqual(<<"google,edgetpu-gs101">>, maps:get(<<"dt.compatible">>, maps:get(details, DA))),
+        ?assertEqual(488, maps:get(<<"linux.dev_major">>, maps:get(details, DA))),
+
+        %% Verify Tensor G4 (zucca) unbound platform device
+        DZ = maps:get(<<"zucca">>, ByName),
+        ?assertEqual(<<"Google">>, maps:get(vendor, DZ)),
+        ?assertEqual(<<"edge-tpu">>, maps:get(family, DZ)),
+        ?assertEqual(soc, maps:get(bus, DZ)),
+        ?assertEqual(unknown, maps:get(state, DZ)),
+        ?assertNot(maps:is_key(driver, DZ)),
+        ?assertNot(maps:is_key(device_path, DZ)),
+        ?assertNot(maps:is_key(accessible, DZ)),
+        ?assertEqual(<<"google,edgetpu-zucca">>, maps:get(<<"dt.compatible">>, maps:get(details, DZ))),
+
+        %% Verify Tensor G3 (rio) /dev/edgetpu-soc fallback and bounded firmware attr rejection
+        {[RioRaw], [], true} = silico_npu_linux_pure:probe_edgetpu_class_dir(ClassRootRio, DevRootRio, ResolveFun),
+        [DR] = maps:get(devices, silico_npu:normalize_raw(#{os => linux, arch => aarch64, raw_devices => [RioRaw]}, pure_erlang)),
+        ?assertEqual(<<"rio">>, maps:get(name, DR)),
+        ?assertEqual(<<"Google">>, maps:get(vendor, DR)),
+        ?assertEqual(<<"edge-tpu">>, maps:get(family, DR)),
+        ?assertEqual(<<"edgetpu_platform">>, maps:get(driver, DR)),
+        ?assertEqual(list_to_binary(DevRioSoc), maps:get(device_path, DR)),
+        ?assertEqual(true, maps:get(accessible, DR)),
+        ?assertEqual([8], maps:get(iommu_groups, DR)),
+        ?assertEqual(489, maps:get(<<"linux.dev_major">>, maps:get(details, DR))),
+        ?assertEqual(1, maps:get(<<"linux.dev_minor">>, maps:get(details, DR))),
+        ?assertNot(maps:is_key(<<"edgetpu.firmware_version">>, maps:get(details, DR))),
+        ?assertNot(maps:is_key(<<"edgetpu.firmware_type">>, maps:get(details, DR))),
+
+        %% Verify missing device node warning + accessible invariant
+        {[RioMissRaw], RioMissWarns, true} =
+            silico_npu_linux_pure:probe_edgetpu_class_dir(ClassRootRio, DevRootEmpty, ResolveFun),
+        ?assertEqual([list_to_binary("missing_device_node:" ++ filename:join(DevRootEmpty, "rio"))], RioMissWarns),
+        [DRMiss] = maps:get(devices, silico_npu:normalize_raw(#{
+            os => linux, arch => aarch64, warnings => RioMissWarns, raw_devices => [RioMissRaw]
+        }, pure_erlang)),
+        ?assertNot(maps:is_key(device_path, DRMiss)),
+        ?assertNot(maps:is_key(accessible, DRMiss)),
+
+        %% Verify unreadable class subdir fallback (simulating restricted sysfs SELinux traversal)
+        JaneiroSub = filename:join(Janeiro, "edgetpu"),
+        ok = file:change_mode(JaneiroSub, 8#000),
+        try
+            {ok, JaneiroReal} = ResolveFun(Janeiro),
+            ?assertEqual({ok, JaneiroReal},
+                         silico_npu_linux_pure:resolve_edgetpu_class_phys_dir(
+                             filename:join(ClassRoot, "edgetpu-soc"), ResolveFun)),
+            ?assertEqual({ok, JaneiroReal},
+                         silico_npu_linux_pure:resolve_edgetpu_class_phys_dir(
+                             filename:join(ClassRoot, "janeiro"), ResolveFun))
+        after
+            _ = file:change_mode(JaneiroSub, 8#755)
+        end,
+
+        %% Verify normalizer-level deduplication when raw edgetpu-soc and janeiro share one id
+        RawUnDeduped = [
+            #{
+                id => <<"/sys/devices/platform/1ce00000.janeiro">>,
+                name => <<"edgetpu-soc">>,
+                bus => soc,
+                phase => 1,
+                state => ready,
+                device_path => <<"/dev/edgetpu-soc">>,
+                accessible => false,
+                details => #{<<"linux.subsystem">> => <<"edgetpu">>}
+            },
+            #{
+                id => <<"/sys/devices/platform/1ce00000.janeiro">>,
+                name => <<"janeiro">>,
+                bus => soc,
+                phase => 1,
+                driver => <<"edgetpu_platform">>,
+                state => ready,
+                device_path => <<"/dev/edgetpu">>,
+                accessible => true,
+                iommu_groups => [7],
+                details => #{
+                    <<"linux.subsystem">> => <<"edgetpu">>,
+                    <<"dt.compatible">> => <<"google,darwinn">>,
+                    <<"edgetpu.firmware_version">> => <<"1.0 vii=2 kci=3">>,
+                    <<"edgetpu.firmware_type">> => <<"prod">>
+                }
+            }
+        ],
+        lists:foreach(
+            fun(Order) ->
+                [Merged] = maps:get(devices, silico_npu:normalize_raw(#{
+                    os => linux, arch => aarch64, raw_devices => Order
+                }, nif)),
+                ?assertEqual(<<"janeiro">>, maps:get(name, Merged)),
+                ?assertEqual(<<"Google">>, maps:get(vendor, Merged)),
+                ?assertEqual(<<"edge-tpu">>, maps:get(family, Merged)),
+                ?assertEqual(soc, maps:get(bus, Merged)),
+                ?assertEqual(<<"edgetpu_platform">>, maps:get(driver, Merged)),
+                ?assertEqual(<<"/dev/edgetpu">>, maps:get(device_path, Merged)),
+                ?assertEqual(true, maps:get(accessible, Merged)),
+                ?assertEqual([7], maps:get(iommu_groups, Merged))
+            end,
+            [RawUnDeduped, lists:reverse(RawUnDeduped)]
+        ),
+
+        %% Source-level parity guard confirming C NIF implements all Google Tensor Edge TPU probes
+        CPath = filename:join(["c_src", "silico_npu_nif.c"]),
+        case filelib:is_regular(CPath) of
+            false ->
+                ok;
+            true ->
+                {ok, CBin} = file:read_file(CPath),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"probe_linux_edgetpu_class(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"probe_linux_edgetpu_platform_driver(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"probe_linux_platform_edgetpu(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"is_google_edgetpu_compatible_str(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"is_google_edgetpu_driver(">>)),
+                ?assertNotEqual(nomatch, binary:match(CBin, <<"is_google_edgetpu_node_name(">>))
+        end
+    after
+        _ = file:del_dir_r(TmpRoot)
+    end.
+
 is_effective_root() ->
     case os:type() of
         {unix, _} -> string:trim(os:cmd("id -u")) =:= "0";

@@ -164,7 +164,7 @@ NIF opt-out precedence (highest to lowest):
 ## Platform Support
 
 - **Live hardware tested**: macOS (`aarch64`), Linux (`aarch64`, `x86_64`).
-- **Supported Linux discovery paths**: `/sys/class/accel` (mainline DRM accelerators and legacy `/dev/accel*`), `/sys/class/hailo_chardev`, `/sys/class/apex`, Arm China `armchina` (`/dev/aipu`), NVIDIA Tegra NVDLA (`/sys/bus/platform/drivers/nvdla`, DeviceTree `nvidia,*-nvdla`, `/dev/nvhost-nvdla*`), Qualcomm `cdsp*` `remoteproc` (`/dev/fastrpc-cdsp*`), VFIO-backed Google Cloud TPUs (`/dev/vfio/*`), and explicit-allowlist PCIe/USB discovery.
+- **Supported Linux discovery paths**: `/sys/class/accel` (mainline DRM accelerators and legacy `/dev/accel*`), `/sys/class/hailo_chardev`, `/sys/class/apex`, `/sys/class/edgetpu` (Google Tensor SoC Edge TPU `edgetpu_platform`, `/dev/edgetpu`), Arm China `armchina` (`/dev/aipu`), NVIDIA Tegra NVDLA (`/sys/bus/platform/drivers/nvdla`, DeviceTree `nvidia,*-nvdla`, `/dev/nvhost-nvdla*`), Qualcomm `cdsp*` `remoteproc` (`/dev/fastrpc-cdsp*`), VFIO-backed Google Cloud TPUs (`/dev/vfio/*`), and explicit-allowlist PCIe/USB discovery.
 - **Supported macOS discovery paths**: `IOKit` Apple Neural Engine (`H11ANEIn` + `pmgr`), explicit-allowlist USB (`IOUSBHostDevice`) and PCIe (`IOPCIDevice`) NPUs.
 
 ## License

@@ -269,4 +269,105 @@ defmodule Silico.NPUTest do
     assert summary =~
              "nvdla1  NVIDIA / nvdla  bus=soc  state=ready  dev=/dev/nvhost-nvdla1 (rw)  driver=nvdla"
   end
+
+  test "normalizes Google Tensor SoC Edge TPU devices with class-entry deduplication" do
+    raw = %{
+      os: :linux,
+      arch: :aarch64,
+      kernel_release: "6.1.0",
+      complete: true,
+      warnings: [],
+      raw_devices: [
+        # Duplicate /sys/class/edgetpu entries (edgetpu-soc and janeiro) for one physical device
+        %{
+          id: "/sys/devices/platform/1ce00000.janeiro",
+          name: "edgetpu-soc",
+          bus: :soc,
+          phase: 1,
+          state: :ready,
+          device_path: "/dev/edgetpu-soc",
+          accessible: false,
+          details: %{"linux.subsystem" => "edgetpu"}
+        },
+        %{
+          id: "/sys/devices/platform/1ce00000.janeiro",
+          name: "janeiro",
+          bus: :soc,
+          phase: 1,
+          driver: "edgetpu_platform",
+          driver_version: "1.0",
+          state: :ready,
+          device_path: "/dev/edgetpu",
+          accessible: true,
+          iommu_groups: [7],
+          details: %{
+            "linux.subsystem" => "edgetpu",
+            "dt.compatible" => "google,darwinn",
+            "linux.dev_major" => 487,
+            "linux.dev_minor" => 0,
+            "edgetpu.firmware_version" => "1.0 vii=2 kci=3",
+            "edgetpu.firmware_type" => "prod"
+          }
+        },
+        # Platform allowlist scan duplicate for the same device must deduplicate cleanly
+        %{
+          id: "/sys/devices/platform/1ce00000.janeiro",
+          name: "janeiro",
+          bus: :soc,
+          phase: 2,
+          driver: "edgetpu_platform",
+          state: :unknown,
+          details: %{"linux.subsystem" => "platform", "dt.compatible" => "google,darwinn"}
+        },
+        # Unbound Tensor G4 platform node
+        %{
+          id: "/sys/devices/platform/1ce00000.zucca",
+          name: "zucca",
+          bus: :soc,
+          phase: 2,
+          state: :unknown,
+          details: %{"linux.subsystem" => "platform", "dt.compatible" => "google,edgetpu-zucca"}
+        }
+      ]
+    }
+
+    snap = :silico_npu.normalize_raw(raw, :nif) |> NPU.from_erlang()
+
+    assert [
+             %Device{name: "janeiro", device_path: "/dev/edgetpu"} = g2,
+             %Device{name: "zucca", device_path: nil} = g4
+           ] = snap.devices
+
+    assert g2.vendor == "Google"
+    assert g2.family == "edge-tpu"
+    assert g2.bus == :soc
+    assert g2.driver == "edgetpu_platform"
+    assert g2.driver_version == "1.0"
+    assert g2.state == :ready
+    assert g2.accessible == true
+    assert g2.iommu_groups == [7]
+    assert g2.details["dt.compatible"] == "google,darwinn"
+    assert g2.details["edgetpu.firmware_version"] == "1.0 vii=2 kci=3"
+    assert g2.details["edgetpu.firmware_type"] == "prod"
+
+    assert g4.vendor == "Google"
+    assert g4.family == "edge-tpu"
+    assert g4.bus == :soc
+    assert g4.driver == nil
+    assert g4.state == :unknown
+    assert g4.accessible == nil
+
+    assert {:ok, caps} = NPU.capabilities(snap)
+    assert caps["npu.count"] == 2
+    assert caps["npu.ready_count"] == 1
+    assert caps["npu.accessible_count"] == 1
+    assert caps["npu.families"] == ["edge-tpu"]
+    assert caps["npu.buses"] == ["soc"]
+    assert caps["npu.drivers"] == ["edgetpu_platform"]
+
+    assert {:ok, summary} = NPU.format_devices(snap)
+
+    assert summary =~
+             "janeiro  Google / edge-tpu  bus=soc  state=ready  dev=/dev/edgetpu (rw)  driver=edgetpu_platform 1.0"
+  end
 end

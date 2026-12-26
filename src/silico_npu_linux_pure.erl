@@ -14,6 +14,11 @@
     read_matching_nvdla_compatible/1,
     probe_tegra_nvdla_dir/3,
     probe_platform_nvdla_dir/3,
+    resolve_edgetpu_class_phys_dir/2,
+    read_matching_edgetpu_compatible/1,
+    probe_edgetpu_class_dir/3,
+    probe_edgetpu_platform_driver_dir/3,
+    probe_platform_edgetpu_dir/3,
     read_pci_info/1,
     read_dev_major_minor/1,
     format_usb_dev_node/2,
@@ -23,6 +28,8 @@
 -define(MAX_U32, 16#ffffffff).
 -define(MAX_U64, 16#ffffffffffffffff).
 -define(MAX_NUMERIC_FILE_BYTES, 127).
+-define(MAX_EDGETPU_FW_VERSION_BYTES, 255).
+-define(MAX_EDGETPU_FW_TYPE_BYTES, 63).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -46,8 +53,11 @@ probe_raw() ->
                         fun probe_rknpu_bsp/0,
                         fun probe_armchina_aipu/0,
                         fun probe_tegra_nvdla/0,
+                        fun probe_edgetpu_class/0,
+                        fun probe_edgetpu_platform_driver/0,
                         fun probe_remoteproc_cdsp/0,
                         fun probe_platform_nvdla/0,
+                        fun probe_platform_edgetpu/0,
                         fun probe_pci_allowlist/0,
                         fun probe_usb_allowlist/0
                     ],
@@ -410,6 +420,92 @@ probe_tegra_nvdla_dir(Dir, DevRoot, ResolvePathFun) ->
         end
     end).
 
+probe_edgetpu_class() ->
+    probe_edgetpu_class_dir("/sys/class/edgetpu", "/dev", fun resolve_sysfs_realpath/1).
+
+-spec probe_edgetpu_class_dir(string(), string(), fun((string()) -> {ok, string()} | error)) ->
+    {[map()], [binary()], boolean()}.
+probe_edgetpu_class_dir(ClassRoot, DevRoot, ResolvePathFun) ->
+    case list_dir_entries_checked(ClassRoot, <<"edgetpu">>) of
+        {Entries, [], true} ->
+            {GroupedMap, WarningsRev} = lists:foldl(
+                fun(Entry, {GAcc, WAcc}) ->
+                    CDir = ClassRoot ++ "/" ++ Entry,
+                    case resolve_edgetpu_class_phys_dir(CDir, ResolvePathFun) of
+                        error ->
+                            {GAcc, [<<"vanished_sysfs_device:edgetpu">> | WAcc]};
+                        {ok, PhysDir} ->
+                            Prev = maps:get(PhysDir, GAcc, []),
+                            {GAcc#{PhysDir => [Entry | Prev]}, WAcc}
+                    end
+                end,
+                {#{}, []},
+                Entries
+            ),
+            PhysDirs = lists:sort(maps:keys(GroupedMap)),
+            {DevsRev, AllWarnsRev} = lists:foldl(
+                fun(PhysDir, {DAcc, WAcc}) ->
+                    ClassEntries = lists:sort(maps:get(PhysDir, GroupedMap)),
+                    {Bus, PciMap, Numa} = maybe_pci_attrs(PhysDir),
+                    InstName = resolve_edgetpu_class_name(PhysDir, Bus, ClassEntries),
+                    {DevNode, PrimaryClassDir} = resolve_edgetpu_dev_info(
+                        ClassRoot, DevRoot, InstName, ClassEntries
+                    ),
+                    {DevAccess, WNew} = check_dev_node(DevNode),
+                    Details0 =
+                        case PrimaryClassDir of
+                            undefined -> #{<<"linux.subsystem">> => <<"edgetpu">>};
+                            CPath -> add_dev_major_minor(CPath, #{<<"linux.subsystem">> => <<"edgetpu">>})
+                        end,
+                    Dev0 = build_edgetpu_device(
+                        PhysDir, InstName, Bus, 1, ready, DevAccess, Details0,
+                        PrimaryClassDir, undefined, undefined, undefined
+                    ),
+                    Dev1 = maybe_put(Dev0, pci, PciMap),
+                    Dev2 = maybe_put(Dev1, numa_node, Numa),
+                    {[Dev2 | DAcc], lists:reverse(WNew, WAcc)}
+                end,
+                {[], WarningsRev},
+                PhysDirs
+            ),
+            {lists:reverse(DevsRev), lists:reverse(AllWarnsRev), true};
+        {_, Warnings, Complete} ->
+            {[], Warnings, Complete}
+    end.
+
+probe_edgetpu_platform_driver() ->
+    probe_edgetpu_platform_driver_dir(
+        "/sys/bus/platform/drivers/edgetpu_platform", "/dev", fun resolve_sysfs_realpath/1
+    ).
+
+-spec probe_edgetpu_platform_driver_dir(string(), string(), fun((string()) -> {ok, string()} | error)) ->
+    {[map()], [binary()], boolean()}.
+probe_edgetpu_platform_driver_dir(DrvDir, DevRoot, ResolvePathFun) ->
+    DrvFallback = list_to_binary(filename:basename(DrvDir)),
+    DrvVerFallback = read_trimmed(DrvDir ++ "/module/version"),
+    list_dir_fold(DrvDir, <<"edgetpu_platform">>, fun(Entry, {DAcc, WAcc}) ->
+        EntryPath = DrvDir ++ "/" ++ Entry,
+        case Entry =:= "module" orelse not is_sysfs_device_symlink(EntryPath) of
+            true ->
+                {DAcc, WAcc};
+            false ->
+                case ResolvePathFun(EntryPath) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        InstName = resolve_nvdla_name(PhysDir, Entry),
+                        {DevNode, _} = resolve_edgetpu_dev_info(none, DevRoot, InstName, []),
+                        {DevAccess, WNew} = check_dev_node(DevNode),
+                        Details0 = #{<<"linux.subsystem">> => <<"platform">>},
+                        Dev = build_edgetpu_device(
+                            PhysDir, InstName, soc, 1, ready, DevAccess, Details0,
+                            undefined, undefined, DrvFallback, DrvVerFallback
+                        ),
+                        {[Dev | DAcc], WNew ++ WAcc}
+                end
+        end
+    end).
+
 probe_remoteproc_cdsp() ->
     list_dir_fold("/sys/class/remoteproc", <<"remoteproc">>, fun(Entry, {DAcc, WAcc}) ->
         RDir = "/sys/class/remoteproc/" ++ Entry,
@@ -582,6 +678,114 @@ build_tegra_nvdla_device(PhysDir, InstName, Phase, State, DevAccess, Details0, M
         state => State,
         iommu_groups => read_iommu_groups(PhysDir),
         details => Details3
+    }),
+    Dev1 = maps:merge(Dev0, DevAccess),
+    Dev2 = maybe_put(Dev1, driver, Drv),
+    Dev3 = maybe_put(Dev2, driver_version, DrvVer),
+    maybe_put(Dev3, numa_node, read_numa_node(PhysDir)).
+
+probe_platform_edgetpu() ->
+    probe_platform_edgetpu_dir("/sys/bus/platform/devices", "/dev", fun resolve_sysfs_realpath/1).
+
+-spec probe_platform_edgetpu_dir(string(), string(), fun((string()) -> {ok, string()} | error)) ->
+    {[map()], [binary()], boolean()}.
+probe_platform_edgetpu_dir(Dir, DevRoot, ResolvePathFun) ->
+    list_dir_fold(Dir, <<"platform">>, fun(Entry, {DAcc, WAcc}) ->
+        PDir = Dir ++ "/" ++ Entry,
+        MatchedCompat = read_matching_edgetpu_compatible(PDir),
+        IsMatch =
+            case MatchedCompat of
+                undefined ->
+                    case read_link_basename(PDir ++ "/driver") of
+                        DrvStr when is_list(DrvStr) ->
+                            case silico_npu_ids:is_google_edgetpu_driver(list_to_binary(DrvStr)) of
+                                true -> true;
+                                false -> is_google_edgetpu_platform_node(PDir, Entry)
+                            end;
+                        undefined ->
+                            is_google_edgetpu_platform_node(PDir, Entry)
+                    end;
+                _ ->
+                    true
+            end,
+        case IsMatch of
+            false ->
+                {DAcc, WAcc};
+            true ->
+                case ResolvePathFun(PDir) of
+                    error ->
+                        {DAcc, WAcc};
+                    {ok, PhysDir} ->
+                        InstName = resolve_nvdla_name(PhysDir, Entry),
+                        {Drv, _DrvVer} = read_driver_and_version(PhysDir),
+                        {State, DevAccess} =
+                            case Drv =/= undefined of
+                                true ->
+                                    {DevNode, _} = resolve_edgetpu_dev_info(none, DevRoot, InstName, []),
+                                    case file:read_link_info(DevNode, [raw]) of
+                                        {ok, _} ->
+                                            {ready, #{
+                                                device_path => list_to_binary(DevNode),
+                                                accessible => is_dev_rw(DevNode)
+                                            }};
+                                        {error, _} ->
+                                            {unknown, #{}}
+                                    end;
+                                false ->
+                                    {unknown, #{}}
+                            end,
+                        Details0 = #{<<"linux.subsystem">> => <<"platform">>},
+                        Dev = build_edgetpu_device(
+                            PhysDir, InstName, soc, 2, State, DevAccess, Details0,
+                            undefined, MatchedCompat, undefined, undefined
+                        ),
+                        {[Dev | DAcc], WAcc}
+                end
+        end
+    end).
+
+build_edgetpu_device(
+    PhysDir, InstName, Bus, Phase, State, DevAccess, Details0,
+    PrimaryClassDir, MatchedCompat, DrvFallback, DrvVerFallback
+) ->
+    {Drv0, DrvVer0} = read_driver_and_version(PhysDir),
+    Drv = case Drv0 of undefined -> DrvFallback; _ -> Drv0 end,
+    DrvVer = case DrvVer0 of undefined -> DrvVerFallback; _ -> DrvVer0 end,
+    DfMap = read_devfreq(PhysDir),
+    DtCompat =
+        case MatchedCompat of
+            undefined ->
+                case read_matching_edgetpu_compatible(PhysDir) of
+                    undefined ->
+                        case read_dt_compatible(PhysDir) of
+                            undefined -> read_uevent_field(PhysDir, <<"OF_COMPATIBLE_0=">>);
+                            C -> C
+                        end;
+                    M ->
+                        M
+                end;
+            M ->
+                M
+        end,
+    FwVersion = read_edgetpu_attr(PhysDir, PrimaryClassDir, "firmware_version", ?MAX_EDGETPU_FW_VERSION_BYTES),
+    FwType = read_edgetpu_attr(PhysDir, PrimaryClassDir, "firmware_type", ?MAX_EDGETPU_FW_TYPE_BYTES),
+    Details1 = maybe_put_bin(Details0, <<"linux.modalias">>, read_trimmed(PhysDir ++ "/modalias")),
+    Details2 = maybe_put_bin(Details1, <<"dt.compatible">>, DtCompat),
+    Details3 = maybe_put_bin(
+        Details2,
+        <<"linux.power_runtime_status">>,
+        read_trimmed(PhysDir ++ "/power/runtime_status")
+    ),
+    Details4 = maybe_put_bin(Details3, <<"edgetpu.firmware_version">>, FwVersion),
+    Details5 = maybe_put_bin(Details4, <<"edgetpu.firmware_type">>, FwType),
+    Dev0 = maps:merge(DfMap, #{
+        id => list_to_binary(PhysDir),
+        name => list_to_binary(InstName),
+        bus => Bus,
+        phase => Phase,
+        state => State,
+        iommu_groups => read_iommu_groups(PhysDir),
+        details => Details5
     }),
     Dev1 = maps:merge(Dev0, DevAccess),
     Dev2 = maybe_put(Dev1, driver, Drv),
@@ -1013,6 +1217,253 @@ parse_of_compat_val(Bin) ->
             end;
         _ ->
             error
+    end.
+
+-spec resolve_edgetpu_class_phys_dir(string(), fun((string()) -> {ok, string()} | error)) ->
+    {ok, string()} | error.
+resolve_edgetpu_class_phys_dir(ClassDir, ResolvePathFun) ->
+    case ResolvePathFun(ClassDir ++ "/device") of
+        {ok, _} = Ok ->
+            Ok;
+        error ->
+            case resolve_edgetpu_class_symlink_phys(ClassDir, ResolvePathFun) of
+                {ok, _} = Ok2 -> Ok2;
+                error -> ResolvePathFun(ClassDir)
+            end
+    end.
+
+resolve_edgetpu_class_symlink_phys(ClassDir, ResolvePathFun) ->
+    case file:read_link(ClassDir) of
+        {ok, Target} when Target =/= "" ->
+            BaseParts =
+                case Target of
+                    [$/ | _] -> [];
+                    _ -> [P || P <- filename:split(filename:dirname(ClassDir)), P =/= "/", P =/= "."]
+                end,
+            TargetParts = [P || P <- filename:split(Target), P =/= "/", P =/= "."],
+            NormParts = normalize_lexical_parts(BaseParts ++ TargetParts, []),
+            case lists:reverse(NormParts) of
+                [_Entry, "edgetpu" | ParentRev] when ParentRev =/= [] ->
+                    Candidate = "/" ++ string:join(lists:reverse(ParentRev), "/"),
+                    ResolvePathFun(Candidate);
+                _ ->
+                    error
+            end;
+        _ ->
+            error
+    end.
+
+normalize_lexical_parts([], Acc) ->
+    lists:reverse(Acc);
+normalize_lexical_parts([".." | Rest], [_ | Acc]) ->
+    normalize_lexical_parts(Rest, Acc);
+normalize_lexical_parts([".." | Rest], []) ->
+    normalize_lexical_parts(Rest, []);
+normalize_lexical_parts([P | Rest], Acc) ->
+    normalize_lexical_parts(Rest, [P | Acc]).
+
+resolve_edgetpu_class_name(PhysDir, soc, ClassEntries) ->
+    case read_uevent_field(PhysDir, <<"OF_NAME=">>) of
+        OfBin when is_binary(OfBin) ->
+            OfStr = binary_to_list(OfBin),
+            case is_safe_dev_token(OfStr) of
+                true -> OfStr;
+                false -> resolve_edgetpu_class_name_of_node(PhysDir, ClassEntries)
+            end;
+        undefined ->
+            resolve_edgetpu_class_name_of_node(PhysDir, ClassEntries)
+    end;
+resolve_edgetpu_class_name(_PhysDir, _Bus, ClassEntries) ->
+    pick_primary_edgetpu_class_entry(ClassEntries).
+
+resolve_edgetpu_class_name_of_node(PhysDir, ClassEntries) ->
+    case read_trimmed(PhysDir ++ "/of_node/name") of
+        NodeBin when is_binary(NodeBin) ->
+            NodeStr = binary_to_list(NodeBin),
+            case is_safe_dev_token(NodeStr) of
+                true -> NodeStr;
+                false -> resolve_edgetpu_class_name_phys_base(PhysDir, ClassEntries)
+            end;
+        undefined ->
+            resolve_edgetpu_class_name_phys_base(PhysDir, ClassEntries)
+    end.
+
+resolve_edgetpu_class_name_phys_base(PhysDir, ClassEntries) ->
+    case extract_nvdla_name_from_entry(filename:basename(PhysDir)) of
+        Cand when is_list(Cand) ->
+            case silico_npu_ids:is_google_edgetpu_node_name(Cand) orelse lists:member(Cand, ClassEntries) of
+                true -> Cand;
+                false -> pick_primary_edgetpu_class_entry(ClassEntries)
+            end;
+        undefined ->
+            pick_primary_edgetpu_class_entry(ClassEntries)
+    end.
+
+pick_primary_edgetpu_class_entry(ClassEntries) ->
+    case [E || E <- ClassEntries, E =/= "edgetpu-soc"] of
+        [First | _] -> First;
+        [] -> hd(ClassEntries)
+    end.
+
+edgetpu_dev_link_matches(Path, InstName, ClassEntries) ->
+    case file:read_link_info(Path, [raw]) of
+        {ok, #file_info{type = symlink}} ->
+            case read_link_basename(Path) of
+                undefined ->
+                    false;
+                TargetBase ->
+                    TargetBase =:= InstName orelse
+                        lists:member(TargetBase, ClassEntries) orelse
+                        TargetBase =:= "edgetpu-soc"
+            end;
+        {ok, _} ->
+            true;
+        {error, _} ->
+            false
+    end.
+
+resolve_edgetpu_dev_info(ClassRoot, DevRoot, InstName, ClassEntries) ->
+    EdgetpuPath = DevRoot ++ "/edgetpu",
+    FoundDev =
+        case edgetpu_dev_link_matches(EdgetpuPath, InstName, ClassEntries) of
+            true ->
+                {found, EdgetpuPath};
+            false ->
+                ChipCands =
+                    case is_safe_dev_token(InstName) of
+                        true -> [DevRoot ++ "/" ++ InstName];
+                        false -> []
+                    end,
+                NonSocCands = [
+                    DevRoot ++ "/" ++ E
+                    || E <- ClassEntries, E =/= "edgetpu-soc", E =/= InstName, is_safe_dev_token(E)
+                ],
+                SocCands =
+                    case ClassEntries =:= [] orelse lists:member("edgetpu-soc", ClassEntries) of
+                        true -> [DevRoot ++ "/edgetpu-soc"];
+                        false -> []
+                    end,
+                find_first_existing_dev_node(ChipCands ++ NonSocCands ++ SocCands)
+        end,
+    DevNode =
+        case FoundDev of
+            {found, P} ->
+                P;
+            none ->
+                case is_safe_dev_token(InstName) of
+                    true -> DevRoot ++ "/" ++ InstName;
+                    false -> EdgetpuPath
+                end
+        end,
+    PrimaryClassDir =
+        case {ClassRoot, ClassEntries} of
+            {none, _} ->
+                undefined;
+            {_, []} ->
+                undefined;
+            {CRoot, _} ->
+                ChosenEntry = pick_edgetpu_class_entry_for_dev(DevNode, InstName, ClassEntries),
+                CRoot ++ "/" ++ ChosenEntry
+        end,
+    {DevNode, PrimaryClassDir}.
+
+find_first_existing_dev_node([]) ->
+    none;
+find_first_existing_dev_node([Path | Rest]) ->
+    case file:read_link_info(Path, [raw]) of
+        {ok, _} -> {found, Path};
+        {error, _} -> find_first_existing_dev_node(Rest)
+    end.
+
+pick_edgetpu_class_entry_for_dev(DevNode, InstName, ClassEntries) ->
+    LinkBase =
+        case file:read_link_info(DevNode, [raw]) of
+            {ok, #file_info{type = symlink}} -> read_link_basename(DevNode);
+            _ -> filename:basename(DevNode)
+        end,
+    case LinkBase =/= undefined andalso lists:member(LinkBase, ClassEntries) of
+        true ->
+            LinkBase;
+        false ->
+            case lists:member(InstName, ClassEntries) of
+                true -> InstName;
+                false -> pick_primary_edgetpu_class_entry(ClassEntries)
+            end
+    end.
+
+read_edgetpu_attr(PhysDir, PrimaryClassDir, AttrName, MaxBytes) ->
+    case read_trimmed_capped(PhysDir ++ "/" ++ AttrName, MaxBytes) of
+        undefined ->
+            case PrimaryClassDir of
+                undefined -> undefined;
+                CDir -> read_trimmed_capped(CDir ++ "/" ++ AttrName, MaxBytes)
+            end;
+        Val ->
+            Val
+    end.
+
+-spec read_matching_edgetpu_compatible(string()) -> binary() | undefined.
+read_matching_edgetpu_compatible(DevDir) ->
+    case prim_file:read_file(DevDir ++ "/of_node/compatible") of
+        {ok, Bin} when byte_size(Bin) > 0 ->
+            Parts = binary:split(Bin, <<0>>, [global]),
+            find_first_edgetpu_compatible(Parts);
+        {ok, <<>>} ->
+            undefined;
+        {error, _} ->
+            read_uevent_matching_edgetpu_compatible(DevDir)
+    end.
+
+find_first_edgetpu_compatible([]) ->
+    undefined;
+find_first_edgetpu_compatible([<<>> | Rest]) ->
+    find_first_edgetpu_compatible(Rest);
+find_first_edgetpu_compatible([Entry | Rest]) ->
+    case silico_npu_ids:is_google_edgetpu_compatible(Entry) of
+        true -> Entry;
+        false -> find_first_edgetpu_compatible(Rest)
+    end.
+
+read_uevent_matching_edgetpu_compatible(Dir) ->
+    case prim_file:read_file(Dir ++ "/uevent") of
+        {ok, Bin} ->
+            Lines = binary:split(Bin, [<<"\r\n">>, <<"\n">>], [global, trim_all]),
+            find_matching_edgetpu_of_compatible_line(Lines);
+        _ ->
+            undefined
+    end.
+
+find_matching_edgetpu_of_compatible_line([]) ->
+    undefined;
+find_matching_edgetpu_of_compatible_line([<<"OF_COMPATIBLE_", Rest/binary>> | Tail]) ->
+    case parse_of_compat_val(Rest) of
+        {ok, Val} ->
+            case silico_npu_ids:is_google_edgetpu_compatible(Val) of
+                true -> Val;
+                false -> find_matching_edgetpu_of_compatible_line(Tail)
+            end;
+        error ->
+            find_matching_edgetpu_of_compatible_line(Tail)
+    end;
+find_matching_edgetpu_of_compatible_line([_ | Tail]) ->
+    find_matching_edgetpu_of_compatible_line(Tail).
+
+is_google_edgetpu_platform_node(PDir, Entry) ->
+    NodeName = resolve_nvdla_name(PDir, Entry),
+    case silico_npu_ids:is_google_edgetpu_node_name(NodeName) of
+        false ->
+            false;
+        true ->
+            Compat =
+                case read_dt_compatible(PDir) of
+                    undefined -> read_uevent_field(PDir, <<"OF_COMPATIBLE_0=">>);
+                    C -> C
+                end,
+            case Compat of
+                undefined -> true;
+                <<"google,", _/binary>> -> true;
+                _ -> false
+            end
     end.
 
 resolve_accel_dev_node(Name) ->

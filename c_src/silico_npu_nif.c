@@ -1851,6 +1851,34 @@ static int is_nvidia_nvdla_driver(const char *drv) {
             strcmp(drv, "nvhost_nvdla") == 0);
 }
 
+static int is_google_edgetpu_compatible_str(const char *s) {
+    if (!s) return 0;
+    if (strcmp(s, "google,darwinn") == 0 ||
+        strcmp(s, "google,edgetpu") == 0 ||
+        strcmp(s, "google,abrolhos") == 0 ||
+        strcmp(s, "google,janeiro") == 0 ||
+        strcmp(s, "google,rio") == 0 ||
+        strcmp(s, "google,zucca") == 0) {
+        return 1;
+    }
+    return (strncmp(s, "google,edgetpu-", 15) == 0 && s[15] != '\0');
+}
+
+static int is_google_edgetpu_driver(const char *drv) {
+    if (!drv || drv[0] == '\0') return 0;
+    return (strcmp(drv, "edgetpu_platform") == 0 ||
+            strcmp(drv, "edgetpu-platform") == 0 ||
+            strcmp(drv, "edgetpu") == 0);
+}
+
+static int is_google_edgetpu_node_name(const char *s) {
+    if (!s || s[0] == '\0') return 0;
+    return (strcmp(s, "abrolhos") == 0 ||
+            strcmp(s, "janeiro") == 0 ||
+            strcmp(s, "rio") == 0 ||
+            strcmp(s, "zucca") == 0);
+}
+
 static int is_safe_dev_token(const char *s) {
     if (!s || s[0] == '\0') return 0;
     if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
@@ -2260,6 +2288,605 @@ static void probe_linux_platform_nvdla(
     free_dir_entry_list(&entries);
 }
 
+static int resolve_edgetpu_class_symlink_phys(const char *class_dir, char *out, size_t cap) {
+    char target[PATH_MAX];
+    ssize_t n = readlink(class_dir, target, sizeof(target) - 1);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+
+    char combined[PATH_MAX * 2];
+    if (target[0] == '/') {
+        if (!copy_str_bounded(combined, sizeof(combined), target)) return 0;
+    } else {
+        const char *slash = strrchr(class_dir, '/');
+        size_t base_len = (slash && slash > class_dir) ? (size_t)(slash - class_dir) : 0;
+        if (base_len == 0 || base_len + 1 + (size_t)n + 1 > sizeof(combined)) return 0;
+        memcpy(combined, class_dir, base_len);
+        combined[base_len] = '/';
+        memcpy(combined + base_len + 1, target, (size_t)n + 1);
+    }
+
+    const char *segs[128];
+    size_t seg_lens[128];
+    size_t seg_count = 0;
+    const char *p = combined;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1 && start[0] == '.') {
+            continue;
+        } else if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (seg_count > 0) seg_count--;
+        } else {
+            if (seg_count >= 128) return 0;
+            segs[seg_count] = start;
+            seg_lens[seg_count] = len;
+            seg_count++;
+        }
+    }
+
+    if (seg_count < 3) return 0;
+    if (seg_lens[seg_count - 2] != 7 || memcmp(segs[seg_count - 2], "edgetpu", 7) != 0) {
+        return 0;
+    }
+
+    char candidate[PATH_MAX];
+    size_t pos = 0;
+    for (size_t i = 0; i < seg_count - 2; i++) {
+        if (pos + 1 + seg_lens[i] >= sizeof(candidate)) return 0;
+        candidate[pos++] = '/';
+        memcpy(candidate + pos, segs[i], seg_lens[i]);
+        pos += seg_lens[i];
+    }
+    candidate[pos] = '\0';
+    return resolve_sysfs_realpath_buf(candidate, out, cap);
+}
+
+static int resolve_edgetpu_class_phys_dir(const char *class_dir, char *out, size_t cap) {
+    char dev_link[PATH_MAX];
+    if (join_path(dev_link, sizeof(dev_link), class_dir, "/device") &&
+        resolve_sysfs_realpath_buf(dev_link, out, cap)) {
+        return 1;
+    }
+    if (resolve_edgetpu_class_symlink_phys(class_dir, out, cap)) {
+        return 1;
+    }
+    return resolve_sysfs_realpath_buf(class_dir, out, cap);
+}
+
+static int str_list_contains(const char *const *list, size_t count, const char *needle) {
+    if (!needle) return 0;
+    for (size_t i = 0; i < count; i++) {
+        if (list[i] && strcmp(list[i], needle) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *pick_primary_edgetpu_class_entry(const char *const *entries, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i] && strcmp(entries[i], "edgetpu-soc") != 0) {
+            return entries[i];
+        }
+    }
+    return (count > 0) ? entries[0] : NULL;
+}
+
+static void resolve_edgetpu_class_name(
+    const char *phys_dir,
+    int is_pci,
+    const char *const *class_entries,
+    size_t class_count,
+    char *out,
+    size_t cap
+) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!is_pci) {
+        char sbuf[256] = "";
+        if (read_uevent_field(phys_dir, "OF_NAME=", sbuf, sizeof(sbuf)) &&
+            is_safe_dev_token(sbuf) && copy_str_bounded(out, cap, sbuf)) {
+            return;
+        }
+        char npath[PATH_MAX];
+        if (join_path(npath, sizeof(npath), phys_dir, "/of_node/name") &&
+            read_file_str(npath, sbuf, sizeof(sbuf)) &&
+            is_safe_dev_token(sbuf) && copy_str_bounded(out, cap, sbuf)) {
+            return;
+        }
+        const char *pbase = strrchr(phys_dir, '/');
+        pbase = (pbase && pbase[1] != '\0') ? (pbase + 1) : phys_dir;
+        if (extract_nvdla_name_from_entry(pbase, sbuf, sizeof(sbuf)) &&
+            (is_google_edgetpu_node_name(sbuf) || str_list_contains(class_entries, class_count, sbuf)) &&
+            copy_str_bounded(out, cap, sbuf)) {
+            return;
+        }
+    }
+    const char *primary = pick_primary_edgetpu_class_entry(class_entries, class_count);
+    if (primary) {
+        copy_str_bounded(out, cap, primary);
+    }
+}
+
+static int edgetpu_dev_link_matches(
+    const char *path,
+    const char *inst_name,
+    const char *const *class_entries,
+    size_t class_count
+) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISLNK(st.st_mode)) return 1;
+    char target_base[160] = "";
+    if (!read_link_basename(path, target_base, sizeof(target_base))) return 0;
+    if (inst_name && strcmp(target_base, inst_name) == 0) return 1;
+    if (str_list_contains(class_entries, class_count, target_base)) return 1;
+    if (strcmp(target_base, "edgetpu-soc") == 0) return 1;
+    return 0;
+}
+
+static void resolve_edgetpu_dev_info(
+    const char *class_root,
+    const char *inst_name,
+    const char *const *class_entries,
+    size_t class_count,
+    char *dev_node_out,
+    size_t dev_node_cap,
+    char *primary_class_dir_out,
+    size_t primary_class_dir_cap
+) {
+    if (dev_node_out && dev_node_cap > 0) dev_node_out[0] = '\0';
+    if (primary_class_dir_out && primary_class_dir_cap > 0) primary_class_dir_out[0] = '\0';
+
+    int found = 0;
+    struct stat st;
+    if (edgetpu_dev_link_matches("/dev/edgetpu", inst_name, class_entries, class_count)) {
+        found = copy_str_bounded(dev_node_out, dev_node_cap, "/dev/edgetpu");
+    }
+    if (!found && is_safe_dev_token(inst_name)) {
+        char cand[320];
+        if (join_path(cand, sizeof(cand), "/dev/", inst_name) && lstat(cand, &st) == 0) {
+            found = copy_str_bounded(dev_node_out, dev_node_cap, cand);
+        }
+    }
+    if (!found) {
+        for (size_t i = 0; i < class_count; i++) {
+            const char *e = class_entries[i];
+            if (!e || strcmp(e, "edgetpu-soc") == 0 ||
+                (inst_name && strcmp(e, inst_name) == 0) || !is_safe_dev_token(e)) {
+                continue;
+            }
+            char cand[320];
+            if (join_path(cand, sizeof(cand), "/dev/", e) && lstat(cand, &st) == 0) {
+                found = copy_str_bounded(dev_node_out, dev_node_cap, cand);
+                break;
+            }
+        }
+    }
+    if (!found && (class_count == 0 || str_list_contains(class_entries, class_count, "edgetpu-soc"))) {
+        if (lstat("/dev/edgetpu-soc", &st) == 0) {
+            found = copy_str_bounded(dev_node_out, dev_node_cap, "/dev/edgetpu-soc");
+        }
+    }
+    if (!found) {
+        if (is_safe_dev_token(inst_name)) {
+            (void)join_path(dev_node_out, dev_node_cap, "/dev/", inst_name);
+        } else {
+            (void)copy_str_bounded(dev_node_out, dev_node_cap, "/dev/edgetpu");
+        }
+    }
+
+    if (class_root && class_count > 0 && primary_class_dir_out && primary_class_dir_cap > 0) {
+        char link_base[160] = "";
+        int have_base = 0;
+        if (dev_node_out[0] != '\0') {
+            if (lstat(dev_node_out, &st) == 0 && S_ISLNK(st.st_mode)) {
+                have_base = read_link_basename(dev_node_out, link_base, sizeof(link_base));
+            } else {
+                const char *b = strrchr(dev_node_out, '/');
+                have_base = copy_str_bounded(link_base, sizeof(link_base), (b && b[1]) ? (b + 1) : dev_node_out);
+            }
+        }
+        const char *chosen = NULL;
+        if (have_base && str_list_contains(class_entries, class_count, link_base)) {
+            chosen = link_base;
+        } else if (inst_name && str_list_contains(class_entries, class_count, inst_name)) {
+            chosen = inst_name;
+        } else {
+            chosen = pick_primary_edgetpu_class_entry(class_entries, class_count);
+        }
+        if (chosen) {
+            (void)join_path3(primary_class_dir_out, primary_class_dir_cap, class_root, "/", chosen);
+        }
+    }
+}
+
+static int read_uevent_matching_edgetpu_compatible(const char *dev_dir, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    char path[PATH_MAX];
+    if (!join_path(path, sizeof(path), dev_dir, "/uevent")) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "OF_COMPATIBLE_", 14) != 0) continue;
+        const char *p = line + 14;
+        if (!isdigit((unsigned char)*p)) continue;
+        while (isdigit((unsigned char)*p)) p++;
+        if (*p != '=') continue;
+        char *val = (char *)(p + 1);
+        size_t len = strlen(val);
+        while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r')) val[--len] = '\0';
+        if (len > 0 && is_google_edgetpu_compatible_str(val) && copy_str_bounded(out, cap, val)) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static int read_matching_edgetpu_compatible(const char *dev_dir, char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = '\0';
+    char path[PATH_MAX];
+    if (join_path(path, sizeof(path), dev_dir, "/of_node/compatible")) {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char raw[1024];
+            size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+            int io_err = ferror(f);
+            fclose(f);
+            if (!io_err && n > 0) {
+                raw[n] = '\0';
+                size_t pos = 0;
+                while (pos < n) {
+                    const char *entry = raw + pos;
+                    size_t elen = strlen(entry);
+                    if (elen > 0 && is_google_edgetpu_compatible_str(entry)) {
+                        return copy_str_bounded(buf, cap, entry);
+                    }
+                    pos += elen + 1;
+                }
+            }
+            return 0;
+        }
+    }
+    return read_uevent_matching_edgetpu_compatible(dev_dir, buf, cap);
+}
+
+static int is_google_edgetpu_platform_node(const char *pdir, const char *entry) {
+    char node_name[256] = "";
+    resolve_nvdla_name(pdir, entry, node_name, sizeof(node_name));
+    if (!is_google_edgetpu_node_name(node_name)) return 0;
+    char compat[256] = "";
+    if (read_dt_compatible(pdir, compat, sizeof(compat)) ||
+        read_uevent_field(pdir, "OF_COMPATIBLE_0=", compat, sizeof(compat))) {
+        return (strncmp(compat, "google,", 7) == 0);
+    }
+    return 1;
+}
+
+static int read_edgetpu_bounded_attr(
+    const char *phys_dir,
+    const char *primary_class_dir,
+    const char *attr_suffix,
+    char *buf,
+    size_t cap
+) {
+    char fpath[PATH_MAX];
+    if (join_path(fpath, sizeof(fpath), phys_dir, attr_suffix) &&
+        read_file_str_ex(fpath, buf, cap, 1)) {
+        return 1;
+    }
+    if (primary_class_dir && primary_class_dir[0] != '\0' &&
+        join_path(fpath, sizeof(fpath), primary_class_dir, attr_suffix) &&
+        read_file_str_ex(fpath, buf, cap, 1)) {
+        return 1;
+    }
+    return 0;
+}
+
+static void append_edgetpu_device(
+    ErlNifEnv *env,
+    const char *phys_dir,
+    const char *inst_name,
+    int is_pci,
+    unsigned int phase,
+    const char *state_atom,
+    const char *subsystem_name,
+    const char *dev_node,
+    int warn_missing_dev_node,
+    const char *primary_class_dir,
+    const char *matched_compat,
+    const char *drv_fallback,
+    const char *drv_ver_fallback,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list
+) {
+    ERL_NIF_TERM dev = enif_make_new_map(env);
+    ERL_NIF_TERM details = enif_make_new_map(env);
+    ERL_NIF_TERM groups = enif_make_list(env, 0);
+
+    map_put(env, &dev, "id", make_bin(env, phys_dir));
+    map_put(env, &dev, "name", make_bin(env, inst_name));
+    map_put(env, &dev, "bus", enif_make_atom(env, is_pci ? "pci" : "soc"));
+    map_put(env, &dev, "phase", enif_make_uint(env, phase));
+    map_put(env, &dev, "state", enif_make_atom(env, state_atom));
+    map_put_bin_key(env, &details, "linux.subsystem", make_bin(env, subsystem_name));
+
+    if (is_pci) {
+        attach_pci_info(env, phys_dir, &dev);
+    }
+    if (primary_class_dir && primary_class_dir[0] != '\0') {
+        attach_dev_major_minor(env, primary_class_dir, &details);
+    }
+    if (dev_node && dev_node[0] != '\0') {
+        if (warn_missing_dev_node) {
+            attach_device_node_access(env, dev_node, &dev, warnings_list);
+        } else {
+            struct stat st;
+            if (lstat(dev_node, &st) == 0) {
+                map_put(env, &dev, "device_path", make_bin(env, dev_node));
+                int ok = (access(dev_node, R_OK | W_OK) == 0);
+                map_put(env, &dev, "accessible", enif_make_atom(env, ok ? "true" : "false"));
+            }
+        }
+    }
+
+    attach_numa_node(env, phys_dir, &dev);
+    char drv_name[128] = "";
+    read_driver_and_version(env, phys_dir, &dev, drv_name, sizeof(drv_name));
+    if (drv_name[0] == '\0' && drv_fallback && drv_fallback[0] != '\0') {
+        map_put(env, &dev, "driver", make_bin(env, drv_fallback));
+        if (drv_ver_fallback && drv_ver_fallback[0] != '\0') {
+            map_put(env, &dev, "driver_version", make_bin(env, drv_ver_fallback));
+        }
+    }
+    read_iommu_group_into_list(env, phys_dir, &groups);
+    read_devfreq_info(env, phys_dir, &dev);
+
+    char sbuf[256] = "";
+    char ftype[64] = "";
+    char fpath[PATH_MAX];
+    if (join_path(fpath, sizeof(fpath), phys_dir, "/modalias") && read_file_str(fpath, sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "linux.modalias", make_bin(env, sbuf));
+    }
+    if (matched_compat && matched_compat[0] != '\0') {
+        map_put_bin_key(env, &details, "dt.compatible", make_bin(env, matched_compat));
+    } else if (read_matching_edgetpu_compatible(phys_dir, sbuf, sizeof(sbuf)) ||
+               read_dt_compatible(phys_dir, sbuf, sizeof(sbuf)) ||
+               read_uevent_field(phys_dir, "OF_COMPATIBLE_0=", sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "dt.compatible", make_bin(env, sbuf));
+    }
+    if (join_path(fpath, sizeof(fpath), phys_dir, "/power/runtime_status") &&
+        read_file_str(fpath, sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "linux.power_runtime_status", make_bin(env, sbuf));
+    }
+    if (read_edgetpu_bounded_attr(phys_dir, primary_class_dir, "/firmware_version", sbuf, sizeof(sbuf))) {
+        map_put_bin_key(env, &details, "edgetpu.firmware_version", make_bin(env, sbuf));
+    }
+    if (read_edgetpu_bounded_attr(phys_dir, primary_class_dir, "/firmware_type", ftype, sizeof(ftype))) {
+        map_put_bin_key(env, &details, "edgetpu.firmware_type", make_bin(env, ftype));
+    }
+
+    map_put(env, &dev, "iommu_groups", groups);
+    map_put(env, &dev, "details", details);
+    *devices_list = enif_make_list_cell(env, dev, *devices_list);
+}
+
+static void probe_linux_edgetpu_class(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *class_root = "/sys/class/edgetpu";
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(class_root, "edgetpu", env, warnings_list, complete, &entries)) return;
+    if (entries.count == 0) {
+        free_dir_entry_list(&entries);
+        return;
+    }
+
+    char **phys_for_entry = (char **)enif_alloc(entries.count * sizeof(char *));
+    char **unique_phys = (char **)enif_alloc(entries.count * sizeof(char *));
+    const char **group_entries = (const char **)enif_alloc(entries.count * sizeof(const char *));
+    if (!phys_for_entry || !unique_phys || !group_entries) {
+        if (phys_for_entry) enif_free(phys_for_entry);
+        if (unique_phys) enif_free(unique_phys);
+        if (group_entries) enif_free(group_entries);
+        free_dir_entry_list(&entries);
+        emit_dir_warning("sysfs_alloc_error:", "edgetpu", env, warnings_list, complete);
+        return;
+    }
+    memset(phys_for_entry, 0, entries.count * sizeof(char *));
+    size_t unique_count = 0;
+    int alloc_err = 0;
+
+    for (size_t i = 0; i < entries.count; i++) {
+        char cdir[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path3(cdir, sizeof(cdir), class_root, "/", entries.names[i]) ||
+            !resolve_edgetpu_class_phys_dir(cdir, phys_dir, sizeof(phys_dir))) {
+            *warnings_list = enif_make_list_cell(env, make_bin(env, "vanished_sysfs_device:edgetpu"), *warnings_list);
+            continue;
+        }
+        size_t plen = strlen(phys_dir);
+        char *dup = (char *)enif_alloc(plen + 1);
+        if (!dup) {
+            alloc_err = 1;
+            break;
+        }
+        memcpy(dup, phys_dir, plen + 1);
+        phys_for_entry[i] = dup;
+
+        int seen = 0;
+        for (size_t j = 0; j < unique_count; j++) {
+            if (strcmp(unique_phys[j], dup) == 0) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) {
+            unique_phys[unique_count++] = dup;
+        }
+    }
+
+    if (alloc_err) {
+        emit_dir_warning("sysfs_alloc_error:", "edgetpu", env, warnings_list, complete);
+    } else {
+        if (unique_count > 1) {
+            qsort(unique_phys, unique_count, sizeof(char *), cmp_cstr_ptr);
+        }
+        for (size_t u = 0; u < unique_count; u++) {
+            const char *phys_dir = unique_phys[u];
+            size_t gcount = 0;
+            for (size_t i = 0; i < entries.count; i++) {
+                if (phys_for_entry[i] && strcmp(phys_for_entry[i], phys_dir) == 0) {
+                    group_entries[gcount++] = entries.names[i];
+                }
+            }
+            if (gcount == 0) continue;
+
+            int is_pci = is_pci_device_dir(phys_dir);
+            char inst_name[256] = "";
+            char dev_node[320] = "";
+            char primary_class_dir[PATH_MAX] = "";
+            resolve_edgetpu_class_name(phys_dir, is_pci, group_entries, gcount, inst_name, sizeof(inst_name));
+            resolve_edgetpu_dev_info(
+                class_root, inst_name, group_entries, gcount,
+                dev_node, sizeof(dev_node),
+                primary_class_dir, sizeof(primary_class_dir)
+            );
+            append_edgetpu_device(
+                env, phys_dir, inst_name, is_pci, 1, "ready", "edgetpu",
+                dev_node[0] ? dev_node : NULL, 1,
+                primary_class_dir[0] ? primary_class_dir : NULL,
+                NULL, NULL, NULL,
+                devices_list, warnings_list
+            );
+        }
+    }
+
+    for (size_t i = 0; i < entries.count; i++) {
+        if (phys_for_entry[i]) enif_free(phys_for_entry[i]);
+    }
+    enif_free(phys_for_entry);
+    enif_free(unique_phys);
+    enif_free(group_entries);
+    free_dir_entry_list(&entries);
+}
+
+static void probe_linux_edgetpu_platform_driver(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *drv_dir = "/sys/bus/platform/drivers/edgetpu_platform";
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(drv_dir, "edgetpu_platform", env, warnings_list, complete, &entries)) return;
+
+    char ver_path[PATH_MAX];
+    char drv_ver_fallback[128] = "";
+    if (join_path(ver_path, sizeof(ver_path), drv_dir, "/module/version")) {
+        (void)read_file_str(ver_path, drv_ver_fallback, sizeof(drv_ver_fallback));
+    }
+
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        if (strcmp(dname, "module") == 0) continue;
+        char entry_path[PATH_MAX];
+        char phys_dir[PATH_MAX];
+        if (!join_path3(entry_path, sizeof(entry_path), drv_dir, "/", dname)) continue;
+        if (!is_sysfs_device_symlink(entry_path)) continue;
+        if (!resolve_sysfs_realpath_buf(entry_path, phys_dir, sizeof(phys_dir))) continue;
+
+        char inst_name[256] = "";
+        char dev_node[320] = "";
+        resolve_nvdla_name(phys_dir, dname, inst_name, sizeof(inst_name));
+        resolve_edgetpu_dev_info(NULL, inst_name, NULL, 0, dev_node, sizeof(dev_node), NULL, 0);
+
+        append_edgetpu_device(
+            env, phys_dir, inst_name, 0, 1, "ready", "platform",
+            dev_node[0] ? dev_node : NULL, 1,
+            NULL, NULL,
+            "edgetpu_platform", drv_ver_fallback[0] ? drv_ver_fallback : NULL,
+            devices_list, warnings_list
+        );
+    }
+    free_dir_entry_list(&entries);
+}
+
+static void probe_linux_platform_edgetpu(
+    ErlNifEnv *env,
+    ERL_NIF_TERM *devices_list,
+    ERL_NIF_TERM *warnings_list,
+    int *complete
+) {
+    const char *plat_dir = "/sys/bus/platform/devices";
+    DirEntryList entries;
+    if (!read_sorted_sysfs_dir(plat_dir, "platform", env, warnings_list, complete, &entries)) return;
+
+    for (size_t i = 0; i < entries.count; i++) {
+        const char *dname = entries.names[i];
+        char pdir[PATH_MAX];
+        if (!join_path3(pdir, sizeof(pdir), plat_dir, "/", dname)) continue;
+
+        char matched_compat[256] = "";
+        int is_match = read_matching_edgetpu_compatible(pdir, matched_compat, sizeof(matched_compat));
+        if (!is_match) {
+            char drv_link[PATH_MAX];
+            char drv_base[128] = "";
+            if (join_path(drv_link, sizeof(drv_link), pdir, "/driver") &&
+                read_link_basename(drv_link, drv_base, sizeof(drv_base)) &&
+                is_google_edgetpu_driver(drv_base)) {
+                is_match = 1;
+            } else if (is_google_edgetpu_platform_node(pdir, dname)) {
+                is_match = 1;
+            }
+        }
+        if (!is_match) continue;
+
+        char phys_dir[PATH_MAX];
+        if (!resolve_sysfs_realpath_buf(pdir, phys_dir, sizeof(phys_dir))) continue;
+
+        char inst_name[256] = "";
+        resolve_nvdla_name(phys_dir, dname, inst_name, sizeof(inst_name));
+
+        char drv_link[PATH_MAX];
+        char drv_base[128] = "";
+        int has_driver = (join_path(drv_link, sizeof(drv_link), phys_dir, "/driver") &&
+                          read_link_basename(drv_link, drv_base, sizeof(drv_base)));
+
+        const char *state_atom = "unknown";
+        char dev_node[320] = "";
+        int attach_dev = 0;
+        if (has_driver) {
+            struct stat st;
+            resolve_edgetpu_dev_info(NULL, inst_name, NULL, 0, dev_node, sizeof(dev_node), NULL, 0);
+            if (dev_node[0] != '\0' && lstat(dev_node, &st) == 0) {
+                state_atom = "ready";
+                attach_dev = 1;
+            }
+        }
+
+        append_edgetpu_device(
+            env, phys_dir, inst_name, 0, 2, state_atom, "platform",
+            attach_dev ? dev_node : NULL, 0,
+            NULL, matched_compat[0] ? matched_compat : NULL,
+            NULL, NULL,
+            devices_list, warnings_list
+        );
+    }
+    free_dir_entry_list(&entries);
+}
+
 static void probe_linux_remoteproc_cdsp(
     ErlNifEnv *env,
     ERL_NIF_TERM *devices_list,
@@ -2613,10 +3240,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     probe_linux_rknpu_bsp(env, &devices, &warnings, &complete);
     probe_linux_armchina_aipu(env, &devices, &warnings, &complete);
     probe_linux_tegra_nvdla(env, &devices, &warnings, &complete);
+    probe_linux_edgetpu_class(env, &devices, &warnings, &complete);
+    probe_linux_edgetpu_platform_driver(env, &devices, &warnings, &complete);
     probe_linux_remoteproc_cdsp(env, &devices, &warnings, &complete);
 
     /* Phase 2: Explicit-allowlist platform, PCI, and USB discovery (deduped in Erlang normalizer) */
     probe_linux_platform_nvdla(env, &devices, &warnings, &complete);
+    probe_linux_platform_edgetpu(env, &devices, &warnings, &complete);
     probe_linux_pci_allowlist(env, &devices, &warnings, &complete);
     probe_linux_usb_allowlist(env, &devices, &warnings, &complete);
 

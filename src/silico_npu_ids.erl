@@ -4,7 +4,10 @@
     is_known_npu_usb/2,
     is_known_npu_pci/3,
     is_nvidia_nvdla_compatible/1,
-    is_nvidia_nvdla_driver/1
+    is_nvidia_nvdla_driver/1,
+    is_google_edgetpu_compatible/1,
+    is_google_edgetpu_driver/1,
+    is_google_edgetpu_node_name/1
 ]).
 
 -spec is_known_npu_usb(non_neg_integer(), non_neg_integer()) -> boolean().
@@ -44,3 +47,30 @@ is_nvidia_nvdla_driver(<<"nvdla">>) -> true;
 is_nvidia_nvdla_driver(<<"nvhost-nvdla">>) -> true;
 is_nvidia_nvdla_driver(<<"nvhost_nvdla">>) -> true;
 is_nvidia_nvdla_driver(_) -> false.
+
+-spec is_google_edgetpu_compatible(term()) -> boolean().
+is_google_edgetpu_compatible(<<"google,darwinn">>) -> true;
+is_google_edgetpu_compatible(<<"google,edgetpu">>) -> true;
+is_google_edgetpu_compatible(<<"google,edgetpu-", Rest/binary>>) when byte_size(Rest) > 0 -> true;
+is_google_edgetpu_compatible(<<"google,abrolhos">>) -> true;
+is_google_edgetpu_compatible(<<"google,janeiro">>) -> true;
+is_google_edgetpu_compatible(<<"google,rio">>) -> true;
+is_google_edgetpu_compatible(<<"google,zucca">>) -> true;
+is_google_edgetpu_compatible(_) -> false.
+
+-spec is_google_edgetpu_driver(term()) -> boolean().
+is_google_edgetpu_driver(<<"edgetpu_platform">>) -> true;
+is_google_edgetpu_driver(<<"edgetpu-platform">>) -> true;
+is_google_edgetpu_driver(<<"edgetpu">>) -> true;
+is_google_edgetpu_driver(_) -> false.
+
+-spec is_google_edgetpu_node_name(term()) -> boolean().
+is_google_edgetpu_node_name(<<"abrolhos">>) -> true;
+is_google_edgetpu_node_name(<<"janeiro">>) -> true;
+is_google_edgetpu_node_name(<<"rio">>) -> true;
+is_google_edgetpu_node_name(<<"zucca">>) -> true;
+is_google_edgetpu_node_name("abrolhos") -> true;
+is_google_edgetpu_node_name("janeiro") -> true;
+is_google_edgetpu_node_name("rio") -> true;
+is_google_edgetpu_node_name("zucca") -> true;
+is_google_edgetpu_node_name(_) -> false.

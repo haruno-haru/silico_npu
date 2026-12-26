@@ -136,7 +136,7 @@ merge_devices(A, B) ->
     Details = maps:merge(maps:get(details, B, #{}), maps:get(details, A, #{})),
     Base = #{
         id => first_defined([maps:get(id, A, undefined), maps:get(id, B, undefined)]),
-        name => first_defined([maps:get(name, A, undefined), maps:get(name, B, undefined)]),
+        name => pick_device_name(maps:get(name, A, undefined), maps:get(name, B, undefined)),
         vendor => first_defined([maps:get(vendor, A, undefined), maps:get(vendor, B, undefined)]),
         family => first_defined([maps:get(family, A, undefined), maps:get(family, B, undefined)]),
         architecture => first_defined([maps:get(architecture, A, undefined), maps:get(architecture, B, undefined)]),
@@ -159,6 +159,11 @@ merge_devices(A, B) ->
     },
     strip_undefined(Base).
 
+pick_device_name(<<"edgetpu-soc">>, B) when is_binary(B), byte_size(B) > 0, B =/= <<"edgetpu-soc">> ->
+    B;
+pick_device_name(A, B) ->
+    first_defined([A, B]).
+
 pick_device_path(A, B) ->
     PA = maps:get(device_path, A, undefined),
     PB = maps:get(device_path, B, undefined),
@@ -167,7 +172,10 @@ pick_device_path(A, B) ->
         {P, undefined} -> {P, maps:get(accessible, A, undefined)};
         {undefined, P} -> {P, maps:get(accessible, B, undefined)};
         {P1, P2} ->
-            case is_secondary_dev_path(P1) andalso not is_secondary_dev_path(P2) of
+            PreferSecond =
+                (is_secondary_dev_path(P1) andalso not is_secondary_dev_path(P2)) orelse
+                    (P2 =:= <<"/dev/edgetpu">> andalso P1 =/= <<"/dev/edgetpu">>),
+            case PreferSecond of
                 true -> {P2, maps:get(accessible, B, undefined)};
                 false -> {P1, maps:get(accessible, A, undefined)}
             end
@@ -175,7 +183,8 @@ pick_device_path(A, B) ->
 
 is_secondary_dev_path(Path) when is_binary(Path) ->
     binary:match(Path, <<"-secure">>) =/= nomatch orelse
-        binary:match(Path, <<"/dev/dri/card">>) =/= nomatch.
+        binary:match(Path, <<"/dev/dri/card">>) =/= nomatch orelse
+        Path =:= <<"/dev/edgetpu-soc">>.
 
 pick_bus(unknown, B) -> B;
 pick_bus(A, _B) -> A.
@@ -356,7 +365,7 @@ classify_by_pci(#{vendor_id := 16#1d87, device_id := 16#1808}) ->
 classify_by_pci(_) ->
     error.
 
-classify_by_driver_and_fw(_Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
+classify_by_driver_and_fw(Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
     case Driver of
         <<"rocket">> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
         <<"rknpu">> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
@@ -366,6 +375,9 @@ classify_by_driver_and_fw(_Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
         <<"hailo1x">> -> {<<"Hailo">>, <<"hailo">>, undefined, unknown};
         <<"hailo1x_pci">> -> {<<"Hailo">>, <<"hailo">>, undefined, unknown};
         <<"apex">> -> {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
+        <<"edgetpu_platform">> -> {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
+        <<"edgetpu-platform">> -> {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
+        <<"edgetpu">> -> {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
         <<"armchina">> -> {<<"Arm China">>, <<"zhouyi">>, undefined, unknown};
         <<"intel_vpu">> -> {<<"Intel">>, <<"intel-npu">>, undefined, unknown};
         <<"amdxdna">> -> {<<"AMD">>, <<"amd-xdna">>, undefined, unknown};
@@ -381,13 +393,15 @@ classify_by_driver_and_fw(_Raw, Driver, DtCompat, AcpiHid, Subsys, RprocName) ->
         <<"nvhost-nvdla">> -> {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
         <<"nvhost_nvdla">> -> {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
         _ ->
-            classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName)
+            classify_by_fw_hints(Raw, DtCompat, AcpiHid, Subsys, RprocName)
     end.
 
-classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName) ->
+classify_by_fw_hints(Raw, DtCompat, AcpiHid, Subsys, RprocName) ->
     case {Subsys, RprocName} of
         {<<"remoteproc">>, <<"cdsp", _/binary>>} ->
             {<<"Qualcomm">>, <<"hexagon">>, undefined, unknown};
+        {<<"edgetpu">>, _} ->
+            {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
         _ ->
             case AcpiHid of
                 <<"CIXH4000">> ->
@@ -397,10 +411,16 @@ classify_by_fw_hints(DtCompat, AcpiHid, Subsys, RprocName) ->
                         true ->
                             {<<"NVIDIA">>, <<"nvdla">>, undefined, unknown};
                         false ->
-                            case DtCompat of
-                                <<"rockchip,", _/binary>> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
-                                <<"arm,ethos-u", _/binary>> -> {<<"Arm">>, <<"ethos-u">>, undefined, unknown};
-                                _ -> {undefined, undefined, undefined, unknown}
+                            case silico_npu_ids:is_google_edgetpu_compatible(DtCompat) orelse
+                                 silico_npu_ids:is_google_edgetpu_node_name(maps:get(name, Raw, undefined)) of
+                                true ->
+                                    {<<"Google">>, <<"edge-tpu">>, undefined, unknown};
+                                false ->
+                                    case DtCompat of
+                                        <<"rockchip,", _/binary>> -> {<<"Rockchip">>, <<"rknpu">>, undefined, unknown};
+                                        <<"arm,ethos-u", _/binary>> -> {<<"Arm">>, <<"ethos-u">>, undefined, unknown};
+                                        _ -> {undefined, undefined, undefined, unknown}
+                                    end
                             end
                     end
             end
