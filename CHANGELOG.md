@@ -2,6 +2,14 @@
 
 All notable changes to `silico_npu` are documented in this file.
 
+## [0.1.4] - 2026-12-26
+
+### Added
+- Zero-wake Linux Google Tensor SoC Edge TPU sysfs probing across both the C11 NIF and `pure_erlang` backend with normalized vendor/family metadata and fixture test coverage.
+
+### Fixed
+- Use the `H11ANEIn` IORegistry entry name on macOS when the parent node lacks an explicit `name` property.
+
 ## [0.1.3] - 2026-12-24
 
 ### Added
